@@ -124,8 +124,10 @@ impl SwapFees {
             .expect("Fee fraction overflow")
     }
 
-    /// Each fee is rounded down after the discount
+    /// Each fee is rounded down after the discount, which takes off at most its part of
+    /// [`MAX_DISCOUNTED_FEE`](intear_dex_common::MAX_DISCOUNTED_FEE) of both fees together
     pub fn discounted(self, fee_discount: FeeDiscountFraction) -> Self {
+        let fee_discount = fee_discount.of_total_fee(self.total());
         Self {
             pool: fee_discount.apply(self.pool),
             protocol: fee_discount.apply(self.protocol),

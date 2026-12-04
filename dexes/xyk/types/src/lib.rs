@@ -708,8 +708,10 @@ impl CurrentFees {
             .map(move |(receiver, fee_fraction)| (receiver, fee_fraction.of(amount_in)))
     }
 
-    /// Each fee is rounded down after the discount
+    /// Each fee is rounded down after the discount, which takes off at most its part of
+    /// [`MAX_DISCOUNTED_FEE`](intear_dex_common::MAX_DISCOUNTED_FEE) of all fees together
     pub fn discounted(mut self, fee_discount: FeeDiscountFraction) -> CurrentFees {
+        let fee_discount = fee_discount.of_total_fee(self.total_fee_fraction());
         for (_, fee_fraction) in self.receivers.iter_mut() {
             *fee_fraction = fee_discount.apply(*fee_fraction);
         }

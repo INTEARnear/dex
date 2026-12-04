@@ -9,6 +9,10 @@ pub struct FeeDiscountFraction(u32);
 
 pub const FULL_FEE_DISCOUNT: FeeDiscountFraction = FeeDiscountFraction::new(1_000_000);
 
+/// The most of a swap's fees that a discount takes its part of, 1%. Pools with higher fees keep
+/// the rest, so a 25% discount on a 10% fee takes off 0.25%.
+pub const MAX_DISCOUNTED_FEE: FeeFraction = FeeFraction::new(10_000);
+
 impl FeeDiscountFraction {
     pub const fn new(millionths: u32) -> Self {
         Self(millionths)
@@ -16,6 +20,23 @@ impl FeeDiscountFraction {
 
     pub const fn get(self) -> u32 {
         self.0
+    }
+
+    /// The discount on each of the fees that add up to `total_fee`, so that they lose at most
+    /// this discount of [`MAX_DISCOUNTED_FEE`] together, rounded down
+    pub fn of_total_fee(self, total_fee: FeeFraction) -> Self {
+        if total_fee <= MAX_DISCOUNTED_FEE {
+            return self;
+        }
+        let discount_of_total_fee = u64::from(self.0)
+            .checked_mul(u64::from(MAX_DISCOUNTED_FEE.get()))
+            .expect("Fee discount overflow")
+            .checked_div(u64::from(total_fee.get()))
+            .expect("Total fee is above the max discounted fee");
+        Self(
+            u32::try_from(discount_of_total_fee)
+                .expect("Discount of a higher fee can't be higher than the discount"),
+        )
     }
 
     /// `fee` without the discount, rounded down

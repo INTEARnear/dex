@@ -16,7 +16,9 @@ pub use bump_allocator::BumpAllocator;
 #[cfg(feature = "dex")]
 pub use fee_balances::FeeBalances;
 pub use fee_balances::{GetPendingFeesArgs, WithdrawFeesArgs};
-pub use fee_discounts::{FULL_FEE_DISCOUNT, FeeDiscountFraction, FeeDiscountInSwapMessage};
+pub use fee_discounts::{
+    FULL_FEE_DISCOUNT, FeeDiscountFraction, FeeDiscountInSwapMessage, MAX_DISCOUNTED_FEE,
+};
 use near_sdk::serde::{Deserialize, Deserializer, Serialize, Serializer};
 use near_sdk::{AccountId, NearToken, json_types::Base64VecU8, near};
 pub use pools::{
