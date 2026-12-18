@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use crypto_bigint::{ConstChoice, I256, U256};
 use intear_dex_common::{
-    AssetId, AssetWithdrawRequest, AssetWithdrawalType, Caller, Dex, DexCallResponse, SwapRequest,
-    SwapRequestAmount, SwapResponse, TokenAmount, env, expect,
+    AssetId, AssetWithdrawRequest, AssetWithdrawalType, Caller, Dex, DexCallResponse, ProtocolFees,
+    SwapRequest, SwapRequestAmount, SwapResponse, TokenAmount, env, expect,
 };
 use near_sdk::{
     AccountId, BlockHeight, BorshStorageKey, CurveType, NearToken, PublicKey, PublicKeyHandle,
@@ -134,6 +134,7 @@ impl Dex for OtcDex {
         let response = SwapResponse {
             amount_in: maker_trade.amount_out,
             amount_out: maker_trade.amount_in,
+            protocol_fees: ProtocolFees::default(),
         };
         let trader_intent = AuthorizedTradeIntent {
             trade_intent: TradeIntent {

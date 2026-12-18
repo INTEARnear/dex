@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use crypto_bigint::U256;
 use intear_dex_common::{
-    AssetId, AssetWithdrawRequest, AssetWithdrawalType, Caller, Dex, DexCallResponse, SwapRequest,
-    SwapRequestAmount, SwapResponse, TokenAmount, env, expect,
+    AssetId, AssetWithdrawRequest, AssetWithdrawalType, Caller, Dex, DexCallResponse, ProtocolFees,
+    SwapRequest, SwapRequestAmount, SwapResponse, TokenAmount, env, expect,
 };
 use near_sdk::{BorshStorageKey, NearToken, PanicOnDefault, near, store::LookupMap};
 use test_dex_types::{
@@ -52,6 +52,7 @@ impl Dex for TestDex {
                 SwapResponse {
                     amount_in: amount,
                     amount_out: amount,
+                    protocol_fees: ProtocolFees::default(),
                 }
             }
             SwapMessage::Pool { pool_id } => self.swap_on_pool(request, pool_id),
@@ -68,6 +69,7 @@ impl Dex for TestDex {
                         amount_out: TokenAmount::new(
                             amount_in.get().checked_mul(rate).expect("Overflow"),
                         ),
+                        protocol_fees: ProtocolFees::default(),
                     },
                     SwapRequestAmount::ExactOut(amount_out) => {
                         expect!(
@@ -79,6 +81,7 @@ impl Dex for TestDex {
                                 amount_out.get().checked_div(rate).unwrap(),
                             ),
                             amount_out,
+                            protocol_fees: ProtocolFees::default(),
                         }
                     }
                 }
@@ -147,6 +150,7 @@ impl TestDex {
         SwapResponse {
             amount_in,
             amount_out,
+            protocol_fees: ProtocolFees::default(),
         }
     }
 }
@@ -249,6 +253,7 @@ impl TestDex {
             },
             add_storage_deposit: storage_cost,
             response: near_sdk::borsh::to_vec(&response).expect("Failed to serialize response"),
+            protocol_fees: ProtocolFees::default(),
         }
     }
 

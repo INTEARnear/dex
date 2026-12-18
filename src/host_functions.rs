@@ -1,6 +1,7 @@
 use wasmi::Caller;
 
 use crate::{CallType, RunnerData};
+use intear_dex_common::AssetId;
 use intear_dex_types::DexEventData;
 use near_sdk::{AccountId, PublicKeyHandle};
 
@@ -86,6 +87,7 @@ macro_rules! impl_supported_host_functions {
         $crate::impl_host_function!($var, dex_event);
         $crate::impl_host_function!($var, oracle_request);
         $crate::impl_host_function!($var, fee_discount);
+        $crate::impl_host_function!($var, protocol_fee_enabled_for_asset);
     };
 }
 
@@ -853,6 +855,28 @@ pub fn fee_discount(caller: Caller<'_, RunnerData>) -> Result<u32, wasmi::Error>
         .data()
         .fee_discount
         .map_or(0, |fee_discount| fee_discount.get()))
+}
+
+pub fn protocol_fee_enabled_for_asset(
+    caller: Caller<'_, RunnerData>,
+    asset_id_len: u64,
+    asset_id_ptr: u64,
+) -> Result<u64, wasmi::Error> {
+    let memory = caller
+        .get_export("memory")
+        .and_then(|m| m.into_memory())
+        .ok_or_else(|| wasmi::Error::new("Failed to get memory"))?;
+    let mut asset_id = vec![0; asset_id_len as usize];
+    memory
+        .read(&caller, asset_id_ptr as usize, &mut asset_id)
+        .map_err(|err| {
+            wasmi::Error::new(format!("Failed to read asset ID from guest memory: {err}"))
+        })?;
+    let asset_id: AssetId = near_sdk::borsh::from_slice(&asset_id)
+        .map_err(|err| wasmi::Error::new(format!("Invalid asset ID: {err}")))?;
+    Ok(u64::from(
+        caller.data().protocol_fee_balances.contains_key(&asset_id),
+    ))
 }
 
 fn alleged_event_user(data: &RunnerData) -> Option<AccountId> {

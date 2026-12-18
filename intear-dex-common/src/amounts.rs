@@ -32,6 +32,10 @@ impl TokenAmount {
     pub fn checked_sub(self, other: Self) -> Option<Self> {
         self.get().checked_sub(other.get()).map(Self::new)
     }
+
+    pub fn checked_mul(self, by: u128) -> Option<Self> {
+        self.get().checked_mul(by).map(Self::new)
+    }
 }
 
 impl fmt::Display for TokenAmount {

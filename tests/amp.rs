@@ -11,8 +11,10 @@ use amp_dex_types::{
 };
 use intear_dex_common::{AssetId, DexId, SwapRequestAmount};
 use intear_dex_types::{
-    AccountOrDexId, DexEventData, FeeDiscount, Operation, OperationsFeeDiscount, SignedFeeDiscount,
-    SwapOperationAmount, TraderFeeDiscount, UnsignedOracleResponse, WithdrawAmount,
+    AccountOrDexId, DexEventData, FeeDiscount, Operation, OperationsFeeDiscount,
+    ProtocolFeeOracleRequest, ProtocolFeeRoute, ProtocolFeeSwap, SignedFeeDiscount,
+    StakingContract, SwapOperationAmount, TraderFeeDiscount, UnsignedOracleResponse,
+    WithdrawAmount,
 };
 use near_crypto::{KeyType, SecretKey};
 use near_sdk::serde_json::json;

@@ -429,26 +429,12 @@ impl DexEngine {
             request.0.len() <= MAX_ORACLE_REQUEST_BYTES,
             "Request is more than {MAX_ORACLE_REQUEST_BYTES} bytes"
         );
-        let Some(fee_receiver_id) = self.oracle_fee_receivers.get(&oracle_key) else {
-            panic!("Oracle {oracle_key} has no fee receiver");
-        };
-        let Some(fee_of_oracle) = self
-            .oracle_fees
-            .get(&oracle_key)
-            .and_then(|fees| fees.get(&fee_asset))
-            .copied()
-        else {
-            panic!("Oracle {oracle_key} doesn't take fees in {fee_asset}");
-        };
+        let oracle_fee = self.internal_oracle_fee(&oracle_key, &fee_asset);
         expect!(
-            fee == fee_of_oracle,
-            "The fee of oracle {oracle_key} is {fee_of_oracle} {fee_asset}, not {fee}"
+            fee == oracle_fee.amount,
+            "The fee of oracle {oracle_key} is {} {fee_asset}, not {fee}",
+            oracle_fee.amount
         );
-        let oracle_fee = OracleFee {
-            receiver_id: fee_receiver_id.clone(),
-            asset_id: fee_asset.clone(),
-            amount: fee,
-        };
         let fee_is_swapped = swap.is_some();
         if let Some(OracleFeeSwap {
             dex_id: swap_dex_id,
@@ -548,6 +534,30 @@ impl DexEngine {
         )
     }
 
+    /// What the oracle that has `oracle_key` takes for a request in `fee_asset`, and who gets it
+    pub(crate) fn internal_oracle_fee(
+        &self,
+        oracle_key: &PublicKeyHandle,
+        fee_asset: &AssetId,
+    ) -> OracleFee {
+        let Some(fee_receiver_id) = self.oracle_fee_receivers.get(oracle_key) else {
+            panic!("Oracle {oracle_key} has no fee receiver");
+        };
+        let Some(fee) = self
+            .oracle_fees
+            .get(oracle_key)
+            .and_then(|fees| fees.get(fee_asset))
+            .copied()
+        else {
+            panic!("Oracle {oracle_key} doesn't take fees in {fee_asset}");
+        };
+        OracleFee {
+            receiver_id: fee_receiver_id.clone(),
+            asset_id: fee_asset.clone(),
+            amount: fee,
+        }
+    }
+
     pub(crate) fn internal_respond_to_oracle_request(
         &self,
         oracle_key: PublicKey,
@@ -595,7 +605,7 @@ impl DexEngine {
 /// The yield id of operations that wait for the oracle with `oracle_key` to
 /// respond to the request with `request_hash`, so that only that oracle can
 /// resume them, and only with a response to that request
-fn oracle_yield_id(
+pub(crate) fn oracle_yield_id(
     oracle_key: &PublicKeyHandle,
     request_hash: CryptoHash,
     nonce: [u8; 32],

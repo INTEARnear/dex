@@ -685,14 +685,16 @@ pub async fn create_translator(dex_engine_contract: &Contract) {
 pub async fn setup_test_environment_with_mainnet_engine(config: TestSetupConfig) -> TestContext {
     let sandbox = near_workspaces::sandbox().await.unwrap();
     let (dex_engine_contract, _) = import_mainnet_engine(&sandbox).await;
-    // The dexes of this repo need its engine, which reads the mainnet state as it is
-    let dex_engine_contract = dex_engine_contract
-        .as_account()
-        .deploy(&get_compiled_wasms().await.contract_wasm)
-        .await
-        .unwrap()
-        .into_result()
-        .unwrap();
+    // The dexes of this repo need its engine, which migrates the mainnet state
+    let result = deploy_code_in_chunks(
+        &dex_engine_contract,
+        &get_compiled_wasms().await.contract_wasm,
+        700_000,
+        "migrate",
+        b"{}",
+    )
+    .await;
+    assert_success(&result).unwrap();
 
     let deployer_id: AccountId = xyk_dex_types::CAN_MIGRATE.to_owned();
     let deployer_key =

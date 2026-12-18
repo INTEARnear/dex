@@ -15,6 +15,7 @@ use near_sdk::{
     AccountId, Gas, NearToken, Promise, PromiseError, PromiseOrValue,
     json_types::{Base64VecU8, U128},
     near,
+    store::{IterableMap, key::Identity},
 };
 use wasmi::{Func, Linker, Module, Store};
 
@@ -118,6 +119,7 @@ impl DexEngine {
         referrer: Option<AccountId>,
         oracle_response: Option<&'a OracleResponse>,
         fee_discount: Option<FeeDiscountFraction>,
+        protocol_fee_balances: &'a IterableMap<AssetId, TokenAmount, Identity>,
     ) -> Result<DexRun, String> {
         let engine = module.engine();
         let storage_usage_before = near_sdk::env::storage_usage();
@@ -135,6 +137,7 @@ impl DexEngine {
                 dex_events: Vec::new(),
                 oracle_response,
                 fee_discount,
+                protocol_fee_balances,
             },
         );
         let mut linker = Linker::new(engine);
@@ -333,6 +336,7 @@ impl DexEngine {
                     .expect("Balance overflow");
             }
         }
+        self.internal_collect_protocol_fees(events, &dex_id, response.protocol_fees);
         IntearDexEvent::Swap {
             dex_id: dex_id.clone(),
             request: swap_request,
@@ -527,6 +531,7 @@ impl DexEngine {
             referrer,
             oracle_response,
             fee_discount,
+            &self.protocol_fee_balances,
         )
         .unwrap_or_else(|err| panic!("Running wasm failed: {err}"));
         events.extend_dex_events(dex_run.dex_events);
@@ -604,6 +609,7 @@ impl DexEngine {
                 }
             }
         }
+        self.internal_collect_protocol_fees(events, &dex_id, response.protocol_fees);
 
         if !response.add_storage_deposit.is_zero() {
             let storage_deposit = TokenAmount::new(response.add_storage_deposit.as_yoctonear());
@@ -685,6 +691,7 @@ impl DexEngine {
             referrer,
             oracle_response,
             fee_discount,
+            &self.protocol_fee_balances,
         )
         .map_err(|err| format!("Running wasm failed: {err}"))?;
         let response: SwapResponse =
@@ -768,6 +775,7 @@ impl DexEngine {
             None,
             None,
             None,
+            &self.protocol_fee_balances,
         )
         .unwrap_or_else(|err| panic!("Running wasm failed: {err}"));
 

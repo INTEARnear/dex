@@ -9,6 +9,7 @@ pub mod internal_asset_operations;
 pub mod internal_operations;
 
 pub mod oracle;
+pub mod protocol_fees;
 pub mod rescue;
 pub mod storage_management;
 
@@ -28,15 +29,15 @@ use intear_dex_common::{
 use intear_dex_types::{
     AccountOrDexId, CAN_PAUSE, DexCallAfterDeploy, DexEventData, DirectWithdrawAmount, FeeDiscount,
     FeeDiscountSignaturePayload, IntearDexEvent, MAX_TRADER_FEE_DISCOUNT_BLOCKS, Operation,
-    OperationsFeeDiscount, QuoteImprovementFee, ReferralFees, SignedFeeDiscount,
-    SwapOperationAmount, TraderFeeDiscount, UnsignedOracleResponse,
+    OperationsFeeDiscount, ProtocolFeeRoute, QuoteImprovementFee, ReferralFees, SignedFeeDiscount,
+    StakingContract, SwapOperationAmount, TraderFeeDiscount, UnsignedOracleResponse,
 };
 use near_sdk::{
     AccountId, BorshStorageKey, CryptoHash, CurveType, Gas, GasWeight, IntoStorageKey, NearToken,
     PanicOnDefault, Promise, PromiseOrValue, PublicKey, PublicKeyHandle,
     json_types::Base64VecU8,
     near,
-    store::{IterableMap, LazyOption, LookupMap},
+    store::{IterableMap, LazyOption, LookupMap, key::Identity},
 };
 
 pub type AssetBalances = IterableMap<AssetId, TokenAmount>;
@@ -95,6 +96,13 @@ pub struct DexEngine {
     fee_discount_signer: Option<PublicKey>,
     /// Wasm code with only the swap method
     dex_swap_codes: LookupMap<DexId, Vec<u8>>,
+    /// Where `send_protocol_fees` sends what protocol fees were swapped for
+    staking_contract: Option<StakingContract>,
+    /// Fees that dexes took for the protocol, apart from the balances of accounts and dexes. Dexes
+    /// take them only in the assets here: the staking token and the assets that have a route.
+    protocol_fee_balances: IterableMap<AssetId, TokenAmount, Identity>,
+    /// How `swap_protocol_fees` swaps the protocol fees in each asset for the staking token
+    protocol_fee_routes: IterableMap<AssetId, ProtocolFeeRoute, Identity>,
     /// The translation of each dex's code
     #[borsh(skip)]
     translated_dex_codes: TranslatedDexCodes,
@@ -126,6 +134,8 @@ enum StorageKey {
     OracleFees,
     DexSwapCodes,
     TranslatedDexSwapCodes,
+    ProtocolFeeBalances,
+    ProtocolFeeRoutes,
 }
 
 enum CallType<'a> {
@@ -323,6 +333,7 @@ pub struct RunnerData<'a> {
     dex_events: Vec<DexEventData>,
     oracle_response: Option<&'a OracleResponse>,
     fee_discount: Option<FeeDiscountFraction>,
+    protocol_fee_balances: &'a IterableMap<AssetId, TokenAmount, Identity>,
 }
 
 #[near]
@@ -344,7 +355,55 @@ impl DexEngine {
             oracle_fees: LookupMap::new(StorageKey::OracleFees),
             fee_discount_signer: None,
             dex_swap_codes: LookupMap::new(StorageKey::DexSwapCodes),
+            staking_contract: None,
+            protocol_fee_balances: IterableMap::with_hasher(StorageKey::ProtocolFeeBalances),
+            protocol_fee_routes: IterableMap::with_hasher(StorageKey::ProtocolFeeRoutes),
             translated_dex_codes: TranslatedDexCodes::default(),
+        }
+    }
+
+    #[private]
+    #[init(ignore_state)]
+    pub fn migrate() -> Self {
+        #[near(serializers=[borsh])]
+        struct OldState {
+            dex_balances: LookupMap<DexId, AssetBalances>,
+            dex_storage: DexStorage,
+            dex_codes: LookupMap<DexId, Vec<u8>>,
+            dex_storage_balances: StorageBalances<DexId>,
+            user_balances: LookupMap<AccountId, AssetBalances>,
+            user_storage_balances: StorageBalances<AccountId>,
+            total_in_custody: IterableMap<AssetId, TokenAmount>,
+            paused: bool,
+            trusted_code_deployer: AccountId,
+            uploaded_code: LazyOption<Vec<u8>>,
+            oracle_fee_receivers: LookupMap<PublicKeyHandle, AccountId>,
+            oracle_fees: LookupMap<PublicKeyHandle, HashMap<AssetId, TokenAmount>>,
+            fee_discount_signer: Option<PublicKey>,
+            dex_swap_codes: LookupMap<DexId, Vec<u8>>,
+            #[borsh(skip)]
+            translated_dex_codes: TranslatedDexCodes,
+        }
+        let old_state: OldState = near_sdk::env::state_read().expect("Failed to read old state");
+        Self {
+            dex_balances: old_state.dex_balances,
+            dex_storage: old_state.dex_storage,
+            dex_codes: old_state.dex_codes,
+            dex_storage_balances: old_state.dex_storage_balances,
+            user_balances: old_state.user_balances,
+            user_storage_balances: old_state.user_storage_balances,
+            total_in_custody: old_state.total_in_custody,
+            paused: old_state.paused,
+            trusted_code_deployer: old_state.trusted_code_deployer,
+            uploaded_code: old_state.uploaded_code,
+            oracle_fee_receivers: old_state.oracle_fee_receivers,
+            oracle_fees: old_state.oracle_fees,
+            fee_discount_signer: old_state.fee_discount_signer,
+            dex_swap_codes: old_state.dex_swap_codes,
+            staking_contract: None,
+            protocol_fee_balances: IterableMap::with_hasher(StorageKey::ProtocolFeeBalances),
+            protocol_fee_routes: IterableMap::with_hasher(StorageKey::ProtocolFeeRoutes),
+            translated_dex_codes: old_state.translated_dex_codes,
         }
     }
 

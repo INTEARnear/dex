@@ -33,7 +33,10 @@ pub enum AuthorizationMethod {
     /// `request`, which the operations started with, is [`OracleResponse::Fill`] with
     /// the trade intent and `nonce`. The nonce can't be used again while the intent
     /// is valid
-    OracleResponse { request: OracleRequest, nonce: Nonce },
+    OracleResponse {
+        request: OracleRequest,
+        nonce: Nonce,
+    },
 }
 
 #[derive(Debug)]

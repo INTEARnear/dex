@@ -6,6 +6,7 @@ mod bump_allocator;
 mod fee_balances;
 mod fee_discounts;
 mod pools;
+mod protocol_fees;
 mod routes;
 
 use std::{collections::HashMap, fmt, fmt::Display, str::FromStr};
@@ -19,11 +20,13 @@ pub use fee_balances::{GetPendingFeesArgs, WithdrawFeesArgs};
 pub use fee_discounts::{
     FULL_FEE_DISCOUNT, FeeDiscountFraction, FeeDiscountInSwapMessage, MAX_DISCOUNTED_FEE,
 };
+use near_sdk::borsh;
 use near_sdk::serde::{Deserialize, Deserializer, Serialize, Serializer};
 use near_sdk::{AccountId, NearToken, json_types::Base64VecU8, near};
 pub use pools::{
     AssetIndex, AssetWithBalance, PayoutGroupShares, PoolAssets, ProviderShares, TotalShares,
 };
+pub use protocol_fees::ProtocolFees;
 pub use routes::{FULL_ROUTE_FRACTION, RouteFraction};
 
 /// Request for a swap operation.
@@ -50,11 +53,34 @@ pub struct SwapRequest {
 ///
 /// To mark operation as unsuccessful and refund the attached
 /// assets to the user, the dex must panic.
-#[derive(Clone, Debug)]
-#[near(serializers=[borsh])]
+#[derive(Clone, Debug, borsh::BorshSerialize)]
+#[borsh(crate = "near_sdk::borsh")]
+#[cfg_attr(
+    all(feature = "abi", not(target_arch = "wasm32")),
+    derive(near_sdk::borsh::BorshSchema)
+)]
 pub struct SwapResponse {
     pub amount_in: TokenAmount,
     pub amount_out: TokenAmount,
+    pub protocol_fees: ProtocolFees,
+}
+
+impl borsh::BorshDeserialize for SwapResponse {
+    fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        Ok(Self {
+            amount_in: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            amount_out: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            protocol_fees: {
+                let mut rest = Vec::new();
+                reader.read_to_end(&mut rest)?;
+                if rest.is_empty() {
+                    ProtocolFees::default()
+                } else {
+                    ProtocolFees::try_from_slice(&rest)?
+                }
+            },
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -64,12 +90,36 @@ pub struct DexCallRequest {
     pub args: Vec<u8>,
 }
 
-#[derive(Clone, Default, Debug)]
-#[near(serializers=[borsh])]
+#[derive(Clone, Default, Debug, borsh::BorshSerialize)]
+#[borsh(crate = "near_sdk::borsh")]
+#[cfg_attr(
+    all(feature = "abi", not(target_arch = "wasm32")),
+    derive(near_sdk::borsh::BorshSchema)
+)]
 pub struct DexCallResponse {
     pub asset_withdraw_requests: Vec<AssetWithdrawRequest>,
     pub add_storage_deposit: NearToken,
     pub response: Vec<u8>,
+    pub protocol_fees: ProtocolFees,
+}
+
+impl borsh::BorshDeserialize for DexCallResponse {
+    fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        Ok(Self {
+            asset_withdraw_requests: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            add_storage_deposit: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            response: borsh::BorshDeserialize::deserialize_reader(reader)?,
+            protocol_fees: {
+                let mut rest = Vec::new();
+                reader.read_to_end(&mut rest)?;
+                if rest.is_empty() {
+                    ProtocolFees::default()
+                } else {
+                    ProtocolFees::try_from_slice(&rest)?
+                }
+            },
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -272,7 +322,7 @@ impl Caller {
 pub mod env {
     use near_sdk::{AccountId, PublicKeyHandle, borsh::BorshSerialize};
 
-    use crate::{Caller, DexId, FeeDiscountFraction};
+    use crate::{AssetId, Caller, DexId, FeeDiscountFraction};
 
     mod sys {
         #[cfg_attr(target_arch = "wasm32", link(wasm_import_module = "env"))]
@@ -289,6 +339,7 @@ pub mod env {
                 request_ptr: u64,
                 register_id: u64,
             ) -> u64;
+            pub fn protocol_fee_enabled_for_asset(asset_id_len: u64, asset_id_ptr: u64) -> u64;
         }
     }
 
@@ -343,6 +394,14 @@ pub mod env {
         (responded == 1).then(|| {
             near_sdk::env::read_register(REGISTER_ID).expect("Oracle response not returned")
         })
+    }
+
+    pub fn protocol_fee_enabled_for_asset(asset_id: &AssetId) -> bool {
+        let asset_id = near_sdk::borsh::to_vec(asset_id).expect("Failed to serialize asset ID");
+        unsafe {
+            sys::protocol_fee_enabled_for_asset(asset_id.len() as u64, asset_id.as_ptr() as u64)
+                == 1
+        }
     }
 }
 

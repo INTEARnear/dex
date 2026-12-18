@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use intear_dex_common::{
     AssetId, AssetWithdrawRequest, AssetWithdrawalType, Caller, Dex, DexCallResponse, FeeBalances,
-    SwapRequest, SwapRequestAmount, SwapResponse, env, expect,
+    ProtocolFees, SwapRequest, SwapRequestAmount, SwapResponse, env, expect,
 };
 use near_sdk::{
     AccountId, BorshStorageKey, NearToken, PanicOnDefault,
@@ -75,6 +75,7 @@ impl Dex for XykDex {
         let mut response = SwapResponse {
             amount_in: TokenAmount::ZERO,
             amount_out: TokenAmount::ZERO,
+            protocol_fees: ProtocolFees::default(),
         };
         let mut updated_pool_ids = Vec::new();
         for (route, amount) in routes.iter().zip(route_amounts) {
@@ -93,6 +94,7 @@ impl Dex for XykDex {
                 .amount_out
                 .checked_add(route_response.amount_out)
                 .expect("Overflow");
+            response.protocol_fees.merge(route_response.protocol_fees);
         }
         self.fees_collected_by_users.flush();
         self.fees_claimable_by_anyone.flush();
@@ -172,43 +174,46 @@ impl XykDex {
             asset_in == request.asset_out,
             "Route doesn't end in asset out"
         );
+        let mut engine_protocol_fees = ProtocolFees::default();
         match request.amount {
             SwapRequestAmount::ExactIn(_) => {
                 let mut hop_amount = amount;
                 for (pool_id, asset_in, asset_out) in hops {
-                    hop_amount = self
-                        .swap_in_pool(
-                            pool_id,
-                            fee_discount,
-                            updated_pool_ids,
-                            asset_in,
-                            asset_out,
-                            SwapRequestAmount::ExactIn(hop_amount),
-                        )
-                        .amount_out;
+                    let hop_response = self.swap_in_pool(
+                        pool_id,
+                        fee_discount,
+                        updated_pool_ids,
+                        asset_in,
+                        asset_out,
+                        SwapRequestAmount::ExactIn(hop_amount),
+                    );
+                    hop_amount = hop_response.amount_out;
+                    engine_protocol_fees.merge(hop_response.protocol_fees);
                 }
                 SwapResponse {
                     amount_in: amount,
                     amount_out: hop_amount,
+                    protocol_fees: engine_protocol_fees,
                 }
             }
             SwapRequestAmount::ExactOut(_) => {
                 let mut hop_amount = amount;
                 for (pool_id, asset_in, asset_out) in hops.into_iter().rev() {
-                    hop_amount = self
-                        .swap_in_pool(
-                            pool_id,
-                            fee_discount,
-                            updated_pool_ids,
-                            asset_in,
-                            asset_out,
-                            SwapRequestAmount::ExactOut(hop_amount),
-                        )
-                        .amount_in;
+                    let hop_response = self.swap_in_pool(
+                        pool_id,
+                        fee_discount,
+                        updated_pool_ids,
+                        asset_in,
+                        asset_out,
+                        SwapRequestAmount::ExactOut(hop_amount),
+                    );
+                    hop_amount = hop_response.amount_in;
+                    engine_protocol_fees.merge(hop_response.protocol_fees);
                 }
                 SwapResponse {
                     amount_in: hop_amount,
                     amount_out: amount,
+                    protocol_fees: engine_protocol_fees,
                 }
             }
         }
@@ -345,6 +350,7 @@ impl XykDex {
             .expect("Underflow");
 
         let mut fees_breakdown = Vec::new();
+        let mut engine_protocol_fees = ProtocolFees::default();
         for (receiver, fee_amount, paid_out_fees) in receiver_fees {
             // What the receiver took in each asset, after converting what its payouts convert
             let mut fees_taken = PoolAssets([TokenAmount::ZERO; 2]);
@@ -378,7 +384,7 @@ impl XykDex {
                     converted_fee
                 };
                 let payout_asset_id = &pool_asset_ids[payout_asset_index];
-                let (account_id, fee_balances) = match receiver {
+                let (account_id, fee_balances, credited_amount) = match receiver {
                     FeeReceiver::Pool => {
                         expect!(
                             let Pool::PublicV3 {
@@ -415,19 +421,28 @@ impl XykDex {
                         account_id,
                         claim_mode: ClaimMode::OnlyOwner,
                         ..
-                    } => (account_id.clone(), &mut self.fees_collected_by_users),
+                    } => (
+                        account_id.clone(),
+                        &mut self.fees_collected_by_users,
+                        payout_amount,
+                    ),
                     FeeReceiver::Account {
                         account_id,
                         claim_mode: ClaimMode::Anyone,
                         ..
-                    } => (account_id.clone(), &mut self.fees_claimable_by_anyone),
+                    } => (
+                        account_id.clone(),
+                        &mut self.fees_claimable_by_anyone,
+                        payout_amount,
+                    ),
                     FeeReceiver::Protocol => (
                         PROTOCOL_FEE_RECEIVER_ID.to_owned(),
                         &mut self.fees_collected_by_users,
+                        engine_protocol_fees.take_protocol_share(payout_asset_id, payout_amount),
                     ),
                 };
                 fees_breakdown.push((receiver.clone(), payout_asset_id.clone(), payout_amount));
-                fee_balances.credit(&account_id, payout_asset_id, payout_amount);
+                fee_balances.credit(&account_id, payout_asset_id, credited_amount);
             }
             // The pool's liquidity and providers took both what they kept of the asset in, and
             // what they converted to the asset out
@@ -462,6 +477,7 @@ impl XykDex {
         let response = SwapResponse {
             amount_in,
             amount_out,
+            protocol_fees: engine_protocol_fees,
         };
         XykDexEvent::Swap {
             pool_id,
@@ -841,6 +857,7 @@ impl XykDex {
             },
             add_storage_deposit: storage_cost,
             response: near_sdk::borsh::to_vec(&response).expect("Failed to serialize response"),
+            ..Default::default()
         }
     }
 

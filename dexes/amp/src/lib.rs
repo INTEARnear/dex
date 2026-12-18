@@ -19,7 +19,7 @@ use amp_dex_types::{
 };
 use intear_dex_common::{
     AssetId, AssetWithdrawRequest, AssetWithdrawalType, Caller, Dex, DexCallResponse, FeeBalances,
-    SwapRequest, SwapRequestAmount, SwapResponse, env, expect,
+    ProtocolFees, SwapRequest, SwapRequestAmount, SwapResponse, env, expect,
 };
 use near_sdk::{
     AccountId, BorshStorageKey, NearToken, PanicOnDefault, PublicKeyHandle,
@@ -77,6 +77,7 @@ impl Dex for AmpDex {
         let mut response = SwapResponse {
             amount_in: TokenAmount::ZERO,
             amount_out: TokenAmount::ZERO,
+            protocol_fees: ProtocolFees::default(),
         };
         let mut updated_pool_ids = Vec::new();
         for (route, amount) in routes.iter().zip(route_amounts) {
@@ -96,6 +97,7 @@ impl Dex for AmpDex {
                 .amount_out
                 .checked_add(route_response.amount_out)
                 .expect("Overflow");
+            response.protocol_fees.merge(route_response.protocol_fees);
         }
         self.fees_collected_by_users.flush();
         for pool_id in updated_pool_ids {
@@ -137,45 +139,48 @@ impl AmpDex {
             asset_in == request.asset_out,
             "Route doesn't end in asset out"
         );
+        let mut engine_protocol_fees = ProtocolFees::default();
         match request.amount {
             SwapRequestAmount::ExactIn(_) => {
                 let mut hop_amount = amount;
                 for (pool_id, asset_in, asset_out) in hops {
-                    hop_amount = self
-                        .swap_in_pool(
-                            pool_id,
-                            fee_discount,
-                            oracle_prices,
-                            updated_pool_ids,
-                            asset_in,
-                            asset_out,
-                            SwapRequestAmount::ExactIn(hop_amount),
-                        )
-                        .amount_out;
+                    let hop_response = self.swap_in_pool(
+                        pool_id,
+                        fee_discount,
+                        oracle_prices,
+                        updated_pool_ids,
+                        asset_in,
+                        asset_out,
+                        SwapRequestAmount::ExactIn(hop_amount),
+                    );
+                    hop_amount = hop_response.amount_out;
+                    engine_protocol_fees.merge(hop_response.protocol_fees);
                 }
                 SwapResponse {
                     amount_in: amount,
                     amount_out: hop_amount,
+                    protocol_fees: engine_protocol_fees,
                 }
             }
             SwapRequestAmount::ExactOut(_) => {
                 let mut hop_amount = amount;
                 for (pool_id, asset_in, asset_out) in hops.into_iter().rev() {
-                    hop_amount = self
-                        .swap_in_pool(
-                            pool_id,
-                            fee_discount,
-                            oracle_prices,
-                            updated_pool_ids,
-                            asset_in,
-                            asset_out,
-                            SwapRequestAmount::ExactOut(hop_amount),
-                        )
-                        .amount_in;
+                    let hop_response = self.swap_in_pool(
+                        pool_id,
+                        fee_discount,
+                        oracle_prices,
+                        updated_pool_ids,
+                        asset_in,
+                        asset_out,
+                        SwapRequestAmount::ExactOut(hop_amount),
+                    );
+                    hop_amount = hop_response.amount_in;
+                    engine_protocol_fees.merge(hop_response.protocol_fees);
                 }
                 SwapResponse {
                     amount_in: hop_amount,
                     amount_out: amount,
+                    protocol_fees: engine_protocol_fees,
                 }
             }
         }
@@ -247,10 +252,13 @@ impl AmpDex {
             *last_price = price;
         }
 
+        let mut engine_protocol_fees = ProtocolFees::default();
+        let protocol_part_of_fee =
+            engine_protocol_fees.take_protocol_share(&asset_in, protocol_fee);
         self.fees_collected_by_users.credit(
             &PROTOCOL_FEE_RECEIVER_ID.to_owned(),
             &asset_in,
-            protocol_fee,
+            protocol_part_of_fee,
         );
         let mut fees_breakdown = vec![(
             FeeReceiver::Pool,
@@ -269,6 +277,7 @@ impl AmpDex {
         let response = SwapResponse {
             amount_in,
             amount_out,
+            protocol_fees: engine_protocol_fees,
         };
         AmpDexEvent::Swap {
             pool_id,
@@ -669,6 +678,7 @@ impl AmpDex {
             add_storage_deposit: storage_cost,
             response: near_sdk::borsh::to_vec(&CreatePoolResponse { pool_id })
                 .expect("Failed to serialize response"),
+            ..Default::default()
         }
     }
 
@@ -979,6 +989,7 @@ impl AmpDex {
         };
         let mut balances = pool.balances();
         let mut fees_breakdown = Vec::new();
+        let mut engine_protocol_fees = ProtocolFees::default();
         let minted_shares = if pool.total_shares.is_none() {
             expect!(
                 amounts.0.iter().all(|amount| !amount.is_zero()),
@@ -1057,10 +1068,12 @@ impl AmpDex {
                 if protocol_fees[asset_index].is_zero() {
                     continue;
                 }
+                let protocol_part_of_fee = engine_protocol_fees
+                    .take_protocol_share(&asset_ids[asset_index], protocol_fees[asset_index]);
                 self.fees_collected_by_users.credit(
                     &PROTOCOL_FEE_RECEIVER_ID.to_owned(),
                     &asset_ids[asset_index],
-                    protocol_fees[asset_index],
+                    protocol_part_of_fee,
                 );
                 fees_breakdown.push((
                     FeeReceiver::Protocol,
@@ -1118,6 +1131,7 @@ impl AmpDex {
         let response = AddLiquidityResponse;
         DexCallResponse {
             response: near_sdk::borsh::to_vec(&response).expect("Failed to serialize response"),
+            protocol_fees: engine_protocol_fees,
             ..Default::default()
         }
     }

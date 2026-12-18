@@ -146,6 +146,47 @@ pub struct OracleFeeSwap {
     pub constraint: Option<TokenAmount>,
 }
 
+/// The contract that stakers lock `token_id` in, which the engine sends what it swapped its
+/// protocol fees for with `ft_transfer_call` and [`PROTOCOL_FEES_MSG`]
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[near(serializers=[borsh, json])]
+pub struct StakingContract {
+    pub account_id: AccountId,
+    pub token_id: AccountId,
+}
+
+/// What the engine sends to the staking contract with what it swapped protocol fees for
+pub const PROTOCOL_FEES_MSG: &str = "revenue";
+
+/// How `swap_protocol_fees` swaps the protocol fees in an asset for the staking token.
+#[derive(Clone, Debug)]
+#[near(serializers=[borsh, json])]
+pub struct ProtocolFeeRoute {
+    pub oracle_request: Option<ProtocolFeeOracleRequest>,
+    /// Each swap takes the whole output of the one before it, and the last outputs the staking
+    /// token
+    pub swaps: Vec<ProtocolFeeSwap>,
+}
+
+#[derive(Clone, Debug)]
+#[near(serializers=[borsh, json])]
+pub struct ProtocolFeeSwap {
+    pub dex_id: DexId,
+    pub message: Base64VecU8,
+    pub asset_out: AssetId,
+}
+
+/// Like [`Operation::OracleRequest`], with the oracle's current fee in `fee_asset_id` paid from
+/// the protocol fees in it
+#[derive(Clone, Debug)]
+#[near(serializers=[borsh, json])]
+pub struct ProtocolFeeOracleRequest {
+    pub oracle_key: PublicKeyHandle,
+    pub dex_id: DexId,
+    pub request: Base64VecU8,
+    pub fee_asset_id: AssetId,
+}
+
 #[derive(Clone, Debug)]
 #[near(serializers=[borsh, json])]
 pub enum Operation {
@@ -510,6 +551,13 @@ mod deprecation_warning_workaround {
             dex_id: DexId,
             request: Base64VecU8,
             nonce: Base64VecU8,
+        },
+        /// The staking contract took `amount` of what protocol fees were swapped for
+        #[event_version("1.0.0")]
+        ProtocolFeesSent {
+            staking_contract_id: AccountId,
+            asset_id: AssetId,
+            amount: TokenAmount,
         },
     }
 }
