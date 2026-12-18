@@ -185,6 +185,47 @@ pub enum PreflightError {
         "{ENGINE_ACCOUNT_ID} runs code from before it took fee discounts, which can't run the code for {dex_id}, since that code reads fee discounts from it"
     )]
     EngineBeforeFeeDiscounts { dex_id: DexId },
+    #[error(
+        "{ENGINE_ACCOUNT_ID} runs code from before it took protocol fees, which can't run the code for {dex_id}, since that code asks it which assets it takes protocol fees in"
+    )]
+    EngineBeforeProtocolFees { dex_id: DexId },
+    #[error(
+        "{ENGINE_ACCOUNT_ID} has no staking contract, which protocol fees are swapped and sent for"
+    )]
+    NoStakingContract,
+    #[error("{ENGINE_ACCOUNT_ID} already sends protocol fees to {staking_contract_id}")]
+    StakingContractUnchanged { staking_contract_id: AccountId },
+    #[error(
+        "{ENGINE_ACCOUNT_ID} swaps protocol fees for {current_token_id}, which can't change, since routes end in it"
+    )]
+    StakingTokenChange { current_token_id: AccountId },
+    #[error(
+        "Protocol fees in the staking token {token_id} are sent without swapping, so they have no route"
+    )]
+    RouteOfStakingToken { token_id: AccountId },
+    #[error("The route ends in {route_end}, but it has to end in the staking token {token_id}")]
+    RouteNotToStakingToken {
+        route_end: String,
+        token_id: AccountId,
+    },
+    #[error(
+        "The oracle {oracle_key} doesn't take fees in {asset_label}, which the route pays it in"
+    )]
+    OracleFeeNotInAsset {
+        oracle_key: String,
+        asset_label: String,
+    },
+    #[error("Protocol fees in {asset_label} have no route to the staking token")]
+    NoProtocolFeeRoute { asset_label: String },
+    #[error("{ENGINE_ACCOUNT_ID} has no protocol fees in {asset_label}")]
+    NoProtocolFees { asset_label: String },
+    #[error(
+        "{ENGINE_ACCOUNT_ID} has {available} of protocol fees, and what's left of it after the oracle's fee of {oracle_fee} has to be more than 10 times the fee"
+    )]
+    ProtocolFeesBelowOracleFee {
+        available: String,
+        oracle_fee: String,
+    },
     #[error("{ENGINE_ACCOUNT_ID} already has {fee_discounts}")]
     FeeDiscountSignerUnchanged { fee_discounts: String },
     #[error("These fees aren't allowed: {problem}")]
@@ -380,8 +421,15 @@ impl PreflightError {
             } => Some(format!("Register it first:\n    {register_command}")),
             Self::EngineWithoutCallAfterDeploy { .. }
             | Self::EngineWithoutSwapCode
-            | Self::EngineBeforeFeeDiscounts { .. } => {
+            | Self::EngineBeforeFeeDiscounts { .. }
+            | Self::EngineBeforeProtocolFees { .. } => {
                 Some("Upgrade the engine with `engine upgrade` first".to_string())
+            }
+            Self::NoStakingContract => Some(
+                "Set it first with `engine protocol-fees set-staking-contract`".to_string(),
+            ),
+            Self::NoProtocolFeeRoute { .. } => {
+                Some("Set one first with `engine protocol-fees set-route`".to_string())
             }
             Self::NotRegisteredWithToken { token_id, .. } => Some(format!(
                 "Use to-balance instead, or pay for storage on {token_id} with its storage_deposit first"
@@ -430,7 +478,14 @@ impl PreflightError {
             | Self::FeeDiscountSignerUnchanged { .. }
             | Self::OtcStorageDepositTooSmall { .. }
             | Self::OtcAuthorizedKeyUnchanged { .. }
-            | Self::InsufficientOtcBalance { .. } => None,
+            | Self::InsufficientOtcBalance { .. }
+            | Self::StakingContractUnchanged { .. }
+            | Self::StakingTokenChange { .. }
+            | Self::RouteOfStakingToken { .. }
+            | Self::RouteNotToStakingToken { .. }
+            | Self::OracleFeeNotInAsset { .. }
+            | Self::NoProtocolFees { .. }
+            | Self::ProtocolFeesBelowOracleFee { .. } => None,
         };
         let report = Report::new(self);
         match suggestion {

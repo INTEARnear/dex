@@ -2,12 +2,13 @@ use crate::common::*;
 
 use amp_dex_types::{
     AddLiquidityArgs, AmpDexEvent, Amplification, AssetIndex, AssetWithBalance, CreatePoolArgs,
-    ExchangePrices, FULL_FEE_DISCOUNT, FULL_FEE_FRACTION, FeeFraction, FeePayoutType, FeeReceiver,
-    GetLiquidityPositionArgs, GetPendingFeesArgs, GetPoolArgs, GetPoolSharesArgs, INITIAL_SHARES,
-    NewPoolRateSource, PROTOCOL_FEE_RECEIVER_ID, PoolId, PoolRateSource, PoolView, Price,
-    PricesRequest, PricesResponse, ProviderShares, RegisterLiquidityArgs, RemoveLiquidityArgs,
-    RouteFraction, SetAmplificationArgs, SetFeeArgs, SetFixedPriceArgs, SetLiquidityFeePayoutArgs,
-    SetOracleKeyArgs, SwapArgs, SwapRoute, TokenAmount, WithdrawFeesArgs,
+    ExchangePrices, FULL_FEE_DISCOUNT, FULL_FEE_FRACTION, FULL_ROUTE_FRACTION, FeeFraction,
+    FeePayoutType, FeeReceiver, GetLiquidityPositionArgs, GetPendingFeesArgs, GetPoolArgs,
+    GetPoolSharesArgs, INITIAL_SHARES, NewPoolRateSource, PROTOCOL_FEE_RECEIVER_ID, PoolId,
+    PoolRateSource, PoolView, Price, PricesRequest, PricesResponse, ProviderShares,
+    RegisterLiquidityArgs, RemoveLiquidityArgs, RouteFraction, SetAmplificationArgs, SetFeeArgs,
+    SetFixedPriceArgs, SetLiquidityFeePayoutArgs, SetOracleKeyArgs, SwapArgs, SwapRoute,
+    TokenAmount, WithdrawFeesArgs,
 };
 use intear_dex_common::{AssetId, DexId, SwapRequestAmount};
 use intear_dex_types::{
@@ -2761,4 +2762,316 @@ async fn test_amp_swaps_run_the_swap_code() {
             "{gas} with swap code, {gas_without_swap_code} without"
         );
     }
+}
+
+/// The pool, amount in and amount out of each swap in `events`
+fn swaps_of(events: &[AmpDexEvent]) -> Vec<(PoolId, u128, u128)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AmpDexEvent::Swap {
+                pool_id,
+                amount_in,
+                amount_out,
+                ..
+            } => Some((*pool_id, amount_in.get(), amount_out.get())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The protocol fees of the swaps and deposits in `events`, each in the asset it's paid in
+fn protocol_fees_of(events: &[AmpDexEvent]) -> Vec<(AssetId, u128)> {
+    events
+        .iter()
+        .flat_map(|event| match event {
+            AmpDexEvent::Swap { fees_breakdown, .. } => fees_breakdown.as_slice(),
+            AmpDexEvent::LiquidityAdded { fees_breakdown, .. } => fees_breakdown.0.as_slice(),
+            _ => &[],
+        })
+        .filter(|(receiver, ..)| *receiver == FeeReceiver::Protocol)
+        .map(|(_, asset_id, fee)| (asset_id.clone(), fee.get()))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_amp_protocol_fees() {
+    let test = setup_amp().await;
+    let TestContext {
+        sandbox,
+        dex_engine_contract,
+        deployer,
+        user1,
+        user2,
+        user3,
+        ft1,
+        ft2,
+        ft3,
+        ..
+    } = &test.context;
+    let dex_id = &test.dex_id;
+    let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
+    let xaut_asset_id = AssetId::Nep141(ft3.id().clone());
+    // 0.1% to the pools, of which the protocol takes 20%
+    let fee = FeeFraction::new(1_000);
+    let near_usdc_pool_id = test
+        .create_pool(test.create_pool_args(fee, (near(1_000_000), usdc(3_750_000))))
+        .await;
+    // XAUT, which the staking contract stakes, is swapped for NEAR at a fixed price
+    let near_xaut_pool_id = test
+        .create_pool(CreatePoolArgs {
+            assets: (near_asset_id.clone(), xaut_asset_id.clone()),
+            decimals: (NEAR_DECIMALS, XAUT_DECIMALS),
+            rate_source: NewPoolRateSource::Fixed("0.001".parse().unwrap()),
+            ..test.create_pool_args(fee, (near(1_000_000), xaut(1_000)))
+        })
+        .await;
+    let usdc_oracle_fee = usdc(1) / 1_000;
+    let prices_request =
+        near_sdk::borsh::to_vec(&PricesRequest::of_pools([(near_asset_id, usdc_asset_id)]))
+            .unwrap();
+    let swap_to_xaut = |pool_ids: Vec<PoolId>| ProtocolFeeSwap {
+        dex_id: dex_id.clone(),
+        message: Base64VecU8(
+            near_sdk::borsh::to_vec(&SwapArgs {
+                routes: vec![SwapRoute {
+                    fraction: FULL_ROUTE_FRACTION,
+                    pool_ids,
+                }],
+            })
+            .unwrap(),
+        ),
+        asset_out: xaut_asset_id.clone(),
+    };
+    let swap_protocol_fees = |asset_id: &AssetId| {
+        user3
+            .call(dex_engine_contract.id(), "swap_protocol_fees")
+            .max_gas()
+            .args_json(json!({ "asset_id": asset_id }))
+    };
+    let set_usdc_oracle_fee = async |usdc_fee: u128| {
+        let result = set_oracle_fees(
+            dex_engine_contract,
+            deployer,
+            &test.oracle_key,
+            &[
+                (near_asset_id.clone(), 0),
+                (usdc_asset_id.clone(), usdc_fee),
+                (xaut_asset_id.clone(), 0),
+            ],
+        )
+        .await;
+        assert_success(&result).unwrap();
+    };
+    let protocol_fee_receiver_fees = async |asset_id: &AssetId| {
+        get_pending_fees(
+            dex_engine_contract,
+            dex_id,
+            &PROTOCOL_FEE_RECEIVER_ID.to_owned(),
+            asset_id,
+        )
+        .await
+    };
+
+    // NEAR is swapped for XAUT on the pool with a fixed price, and USDC on both pools, after
+    // asking the oracle for the prices of the first
+    let result = set_staking_contract(
+        dex_engine_contract,
+        &StakingContract {
+            account_id: user2.id().clone(),
+            token_id: ft3.id().clone(),
+        },
+    )
+    .await;
+    assert_success(&result).unwrap();
+    let result = set_protocol_fee_route(
+        dex_engine_contract,
+        near_asset_id,
+        &ProtocolFeeRoute {
+            oracle_request: None,
+            swaps: vec![swap_to_xaut(vec![near_xaut_pool_id])],
+        },
+    )
+    .await;
+    assert_success(&result).unwrap();
+    let result = set_protocol_fee_route(
+        dex_engine_contract,
+        usdc_asset_id,
+        &ProtocolFeeRoute {
+            oracle_request: Some(ProtocolFeeOracleRequest {
+                oracle_key: oracle_key_handle(&test.oracle_key),
+                dex_id: dex_id.clone(),
+                request: Base64VecU8(prices_request.clone()),
+            }),
+            swaps: vec![swap_to_xaut(vec![near_usdc_pool_id, near_xaut_pool_id])],
+        },
+    )
+    .await;
+    assert_success(&result).unwrap();
+
+    // The engine takes half of the protocol's part of the fees of swaps and deposits in either
+    // asset, rounded down, and the protocol fee receiver of the dex keeps the rest
+    deposit_near(dex_engine_contract, user1, NearToken::from_near(1)).await;
+    deposit_ft(dex_engine_contract, deployer, ft1, user1, near(2_000)).await;
+    deposit_ft(dex_engine_contract, deployer, ft2, user1, usdc(1_000)).await;
+    let mut events = Vec::new();
+    let result = test
+        .swap_with_prices(
+            user1,
+            near_usdc_pool_id,
+            &test.oracle_key,
+            &agreeing_prices(),
+            near_asset_id,
+            SwapRequestAmount::ExactIn(TokenAmount::new(near(1_000))),
+            None,
+        )
+        .await;
+    assert_success(&result).unwrap();
+    events.extend(amp_events(&result));
+    let result = test
+        .swap_with_prices(
+            user1,
+            near_usdc_pool_id,
+            &test.oracle_key,
+            &agreeing_prices(),
+            usdc_asset_id,
+            SwapRequestAmount::ExactIn(TokenAmount::new(usdc(1_000))),
+            None,
+        )
+        .await;
+    assert_success(&result).unwrap();
+    events.extend(amp_events(&result));
+    let result = test
+        .execute_with_prices(
+            user1,
+            near_usdc_pool_id,
+            &agreeing_prices(),
+            vec![
+                dex_call(
+                    dex_id,
+                    "register_liquidity",
+                    near_sdk::borsh::to_vec(&RegisterLiquidityArgs {
+                        pool_id: near_usdc_pool_id,
+                    })
+                    .unwrap(),
+                    &[(AssetId::Near, NearToken::from_millinear(10).as_yoctonear())],
+                ),
+                dex_call(
+                    dex_id,
+                    "add_liquidity",
+                    near_sdk::borsh::to_vec(&AddLiquidityArgs {
+                        pool_id: near_usdc_pool_id,
+                        min_shares_received: None,
+                    })
+                    .unwrap(),
+                    &[(near_asset_id.clone(), near(1_000))],
+                ),
+            ],
+        )
+        .await;
+    assert_success(&result).unwrap();
+    let deposit_events = amp_events(&result);
+    assert!(!protocol_fees_of(&deposit_events).is_empty());
+    events.extend(deposit_events);
+    let mut engine_protocol_fees = HashMap::from([
+        (near_asset_id.clone(), 0),
+        (usdc_asset_id.clone(), 0),
+        (xaut_asset_id.clone(), 0),
+    ]);
+    let mut dex_protocol_fees = HashMap::<AssetId, u128>::new();
+    for (asset_id, protocol_fee) in protocol_fees_of(&events) {
+        *engine_protocol_fees.get_mut(&asset_id).unwrap() += protocol_fee / 2;
+        *dex_protocol_fees.entry(asset_id).or_default() += protocol_fee - protocol_fee / 2;
+    }
+    assert!(engine_protocol_fees[near_asset_id] > 0 && engine_protocol_fees[usdc_asset_id] > 0);
+    assert_eq!(
+        get_protocol_fee_balances(dex_engine_contract).await,
+        engine_protocol_fees
+    );
+    for asset_id in [near_asset_id, usdc_asset_id] {
+        assert_eq!(
+            protocol_fee_receiver_fees(asset_id).await,
+            dex_protocol_fees[asset_id]
+        );
+    }
+
+    // The NEAR is swapped for XAUT, whose swap pays protocol fees in NEAR again
+    let near_swapped = engine_protocol_fees[near_asset_id];
+    let result = swap_protocol_fees(near_asset_id).transact().await.unwrap();
+    assert_success(&result).unwrap();
+    let events = amp_events(&result);
+    let [(pool_id, amount_in, xaut_out)] = swaps_of(&events)[..] else {
+        panic!("Expected one swap, got {events:?}");
+    };
+    assert_eq!((pool_id, amount_in), (near_xaut_pool_id, near_swapped));
+    let [(_, near_protocol_fee)] = protocol_fees_of(&events)[..] else {
+        panic!("Expected one protocol fee in NEAR");
+    };
+    *engine_protocol_fees.get_mut(near_asset_id).unwrap() = near_protocol_fee / 2;
+    *engine_protocol_fees.get_mut(&xaut_asset_id).unwrap() += xaut_out;
+    assert_eq!(
+        get_protocol_fee_balances(dex_engine_contract).await,
+        engine_protocol_fees
+    );
+
+    // The USDC is swapped once the oracle responds, if it's more than 10 times the oracle's fee
+    // after the fee, which is paid from it
+    set_usdc_oracle_fee(engine_protocol_fees[usdc_asset_id] / 10).await;
+    let result = swap_protocol_fees(usdc_asset_id).transact().await.unwrap();
+    assert!(
+        format!("{result:?}")
+            .contains("Swap amount should be at least 10x higher than the oracle fee")
+    );
+    set_usdc_oracle_fee(usdc_oracle_fee).await;
+    let oracle_usdc_fees_before = inner_balance(
+        dex_engine_contract,
+        AccountOrDexId::Account(deployer.id().clone()),
+        usdc_asset_id,
+    )
+    .await;
+    let usdc_swapped = engine_protocol_fees[usdc_asset_id] - usdc_oracle_fee;
+    let waiting = swap_protocol_fees(usdc_asset_id)
+        .transact_async()
+        .await
+        .unwrap();
+    let nonces = waiting_for_oracle_request(sandbox, &[&waiting], &prices_request).await;
+    let outcome = oracle_respond(
+        sandbox,
+        dex_engine_contract,
+        &test.oracle_key,
+        &prices_request,
+        near_sdk::borsh::to_vec(&agreeing_prices()).unwrap(),
+        nonces,
+    )
+    .await;
+    assert_gas_key_call_success(&outcome).unwrap();
+    let result = waiting.await.unwrap();
+    assert_success(&result).unwrap();
+    let events = amp_events(&result);
+    let [(first_pool_id, usdc_in, _), (second_pool_id, _, xaut_out)] = swaps_of(&events)[..] else {
+        panic!("Expected two swaps, got {events:?}");
+    };
+    assert_eq!(
+        (first_pool_id, second_pool_id),
+        (near_usdc_pool_id, near_xaut_pool_id)
+    );
+    assert_eq!(usdc_in, usdc_swapped);
+    for (asset_id, protocol_fee) in protocol_fees_of(&events) {
+        *engine_protocol_fees.get_mut(&asset_id).unwrap() += protocol_fee / 2;
+    }
+    *engine_protocol_fees.get_mut(usdc_asset_id).unwrap() -= usdc_swapped + usdc_oracle_fee;
+    *engine_protocol_fees.get_mut(&xaut_asset_id).unwrap() += xaut_out;
+    assert_eq!(
+        get_protocol_fee_balances(dex_engine_contract).await,
+        engine_protocol_fees
+    );
+    assert_eq!(
+        inner_balance(
+            dex_engine_contract,
+            AccountOrDexId::Account(deployer.id().clone()),
+            usdc_asset_id,
+        )
+        .await,
+        oracle_usdc_fees_before + usdc_oracle_fee
+    );
 }

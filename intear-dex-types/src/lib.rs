@@ -176,15 +176,14 @@ pub struct ProtocolFeeSwap {
     pub asset_out: AssetId,
 }
 
-/// Like [`Operation::OracleRequest`], with the oracle's current fee in `fee_asset_id` paid from
-/// the protocol fees in it
+/// Like [`Operation::OracleRequest`], with the oracle's current fee paid from the protocol fees in
+/// the asset that the route swaps
 #[derive(Clone, Debug)]
 #[near(serializers=[borsh, json])]
 pub struct ProtocolFeeOracleRequest {
     pub oracle_key: PublicKeyHandle,
     pub dex_id: DexId,
     pub request: Base64VecU8,
-    pub fee_asset_id: AssetId,
 }
 
 #[derive(Clone, Debug)]

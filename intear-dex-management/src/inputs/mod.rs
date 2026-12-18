@@ -11,6 +11,7 @@ pub mod near_amount;
 pub mod oracle_key;
 pub mod percent;
 pub mod pool_id;
+pub mod protocol_fee_route;
 pub mod rate_source;
 pub mod share;
 

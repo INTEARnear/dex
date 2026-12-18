@@ -5,8 +5,9 @@ use intear_dex::oracle::{
 };
 use intear_dex_common::{AssetId, DexId, FeeFraction, SwapRequestAmount, TokenAmount};
 use intear_dex_types::{
-    AccountOrDexId, DexCallAfterDeploy, Operation, OracleFeeSwap, QuoteImprovementFee,
-    SwapAdvancedMode, SwapOperationAmount, SwapOption, WithdrawAmount,
+    AccountOrDexId, DexCallAfterDeploy, IntearDexEvent, Operation, OracleFeeSwap,
+    ProtocolFeeOracleRequest, ProtocolFeeRoute, ProtocolFeeSwap, QuoteImprovementFee,
+    StakingContract, SwapAdvancedMode, SwapOperationAmount, SwapOption, WithdrawAmount,
 };
 use near_contract_standards::storage_management::{StorageBalance, StorageBalanceBounds};
 use near_crypto::{KeyType, SecretKey};
@@ -8029,4 +8030,1406 @@ async fn test_set_fee_discount_signer() {
     let result = set_fee_discount_signer(&dex_engine_contract, None).await;
     assert_success(&result).unwrap();
     assert_eq!(get_fee_discount_signer(&dex_engine_contract).await, None);
+}
+
+/// What the engine says the staking contract took in the `protocol_fees_sent` events of the
+/// transaction
+fn protocol_fees_sent(result: &ExecutionFinalResult) -> Vec<(AccountId, AssetId, u128)> {
+    result
+        .logs()
+        .into_iter()
+        .filter_map(|log| log.strip_prefix("EVENT_JSON:"))
+        .filter_map(|event| near_sdk::serde_json::from_str(event).ok())
+        .filter_map(|event| match event {
+            IntearDexEvent::ProtocolFeesSent {
+                staking_contract_id,
+                asset_id,
+                amount,
+            } => Some((staking_contract_id, asset_id, amount.get())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A swap of an exact amount of `asset_id` for itself on the test dex, which takes
+/// `protocol_fee` of it for the protocol
+fn swap_with_protocol_fee(
+    dex_id: &DexId,
+    asset_id: &AssetId,
+    amount: u128,
+    protocol_fee: u128,
+) -> Operation {
+    Operation::SwapSimple {
+        dex_id: dex_id.clone(),
+        message: Base64VecU8(
+            near_sdk::borsh::to_vec(&SwapMessage::SameWithProtocolFee {
+                protocol_fee: TokenAmount::new(protocol_fee),
+            })
+            .unwrap(),
+        ),
+        asset_in: asset_id.clone(),
+        asset_out: asset_id.clone(),
+        amount: SwapOperationAmount::Amount(SwapRequestAmount::ExactIn(TokenAmount::new(amount))),
+        constraint: None,
+        quote_improvement_fee: None,
+    }
+}
+
+#[tokio::test]
+async fn test_protocol_fees() {
+    let pool_creation_fee = NearToken::from_millinear(10);
+    let pool_liquidity = (1_000_000u128, 2_000_000u128);
+    let user1_deposit = 10_000u128;
+    let TestContext {
+        dex_engine_contract,
+        user1,
+        user2,
+        user3,
+        deployer,
+        ft1,
+        ft2,
+        ft3,
+        ..
+    } = setup_test_environment_with_config(TestSetupConfig {
+        dex: Some(DexSetupConfig {
+            id: "dex".to_string(),
+            code: get_compiled_wasms().await.test_dex_wasm.clone(),
+            init_method: Some(("new".to_string(), vec![])),
+        }),
+        register_assets_for_all: true,
+        ft_storage_deposit_for_all: true,
+    })
+    .await;
+    let dex_id = DexId {
+        deployer: deployer.id().clone(),
+        id: "dex".to_string(),
+    };
+    let ft1_asset_id = AssetId::Nep141(ft1.id().clone());
+    let ft2_asset_id = AssetId::Nep141(ft2.id().clone());
+    let staking_token = AssetId::Nep141(ft3.id().clone());
+    // user2 stakes ft3, and has storage on it, but no code yet
+    let staking_contract = StakingContract {
+        account_id: user2.id().clone(),
+        token_id: ft3.id().clone(),
+    };
+    let execute_operations = async |account: &near_workspaces::Account,
+                                    operations: Vec<Operation>| {
+        account
+            .call(dex_engine_contract.id(), "execute_operations")
+            .max_gas()
+            .deposit(NearToken::from_yoctonear(1))
+            .args_json(json!({ "operations": operations }))
+            .transact()
+            .await
+            .unwrap()
+    };
+    let swap_protocol_fees = async |asset_id: &AssetId| {
+        user3
+            .call(dex_engine_contract.id(), "swap_protocol_fees")
+            .max_gas()
+            .args_json(json!({ "asset_id": asset_id }))
+            .transact()
+            .await
+            .unwrap()
+    };
+    let send_protocol_fees = async || {
+        user3
+            .call(dex_engine_contract.id(), "send_protocol_fees")
+            .max_gas()
+            .args_json(json!({}))
+            .transact()
+            .await
+            .unwrap()
+    };
+    let balance_on_engine = async |owner: AccountOrDexId, asset_id: &AssetId| {
+        get_inner_asset_balance(&dex_engine_contract, owner, asset_id.clone())
+            .await
+            .unwrap()
+            .map_or(0, |balance| balance.0)
+    };
+    let total_in_custody = async |asset_id: &AssetId| {
+        dex_engine_contract
+            .view("total_in_custody")
+            .args_json(json!({ "asset_id": asset_id }))
+            .await
+            .unwrap()
+            .json::<Option<U128>>()
+            .unwrap()
+            .map_or(0, |total| total.0)
+    };
+    let get_staking_contract = async || {
+        dex_engine_contract
+            .view("get_staking_contract")
+            .await
+            .unwrap()
+            .json::<Option<StakingContract>>()
+            .unwrap()
+    };
+    let route_on_pool = |pool_id: PoolId| ProtocolFeeRoute {
+        oracle_request: None,
+        swaps: vec![ProtocolFeeSwap {
+            dex_id: dex_id.clone(),
+            message: Base64VecU8(near_sdk::borsh::to_vec(&SwapMessage::Pool { pool_id }).unwrap()),
+            asset_out: staking_token.clone(),
+        }],
+    };
+
+    // The deployer makes a pool of ft1 and ft3 that the route of ft1 swaps on, and user1 has
+    // ft1 and ft2 on the engine
+    for (ft, amount) in [(&ft1, pool_liquidity.0), (&ft3, pool_liquidity.1)] {
+        let result = deployer
+            .call(ft.id(), "ft_transfer_call")
+            .max_gas()
+            .deposit(NearToken::from_yoctonear(1))
+            .args_json(json!({
+                "receiver_id": dex_engine_contract.id(),
+                "amount": U128(amount),
+                "msg": "",
+            }))
+            .transact()
+            .await
+            .unwrap();
+        assert_success(&result).unwrap();
+    }
+    let result = deployer
+        .call(dex_engine_contract.id(), "deposit_near")
+        .max_gas()
+        .deposit(pool_creation_fee)
+        .args_json(json!({}))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let result = execute_operations(
+        &deployer,
+        vec![
+            Operation::DexCall {
+                dex_id: dex_id.clone(),
+                method: "create_pool".to_string(),
+                args: Base64VecU8(
+                    near_sdk::borsh::to_vec(&CreatePoolArgs {
+                        assets: (ft1_asset_id.clone(), staking_token.clone()),
+                    })
+                    .unwrap(),
+                ),
+                attached_assets: HashMap::from([(
+                    AssetId::Near,
+                    TokenAmount::new(pool_creation_fee.as_yoctonear()),
+                )]),
+            },
+            Operation::DexCall {
+                dex_id: dex_id.clone(),
+                method: "add_liquidity".to_string(),
+                args: Base64VecU8(
+                    near_sdk::borsh::to_vec(&AddLiquidityArgs { pool_id: 0 }).unwrap(),
+                ),
+                attached_assets: HashMap::from([
+                    (ft1_asset_id.clone(), TokenAmount::new(pool_liquidity.0)),
+                    (staking_token.clone(), TokenAmount::new(pool_liquidity.1)),
+                ]),
+            },
+        ],
+    )
+    .await;
+    assert_success(&result).unwrap();
+    for ft in [&ft1, &ft2] {
+        let result = deployer
+            .call(ft.id(), "ft_transfer")
+            .max_gas()
+            .deposit(NearToken::from_yoctonear(1))
+            .args_json(json!({ "receiver_id": user1.id(), "amount": U128(user1_deposit) }))
+            .transact()
+            .await
+            .unwrap();
+        assert_success(&result).unwrap();
+        let result = user1
+            .call(ft.id(), "ft_transfer_call")
+            .max_gas()
+            .deposit(NearToken::from_yoctonear(1))
+            .args_json(json!({
+                "receiver_id": dex_engine_contract.id(),
+                "amount": U128(user1_deposit),
+                "msg": "",
+            }))
+            .transact()
+            .await
+            .unwrap();
+        assert_success(&result).unwrap();
+    }
+    let ft1_in_custody = total_in_custody(&ft1_asset_id).await;
+    let dex_ft1 = balance_on_engine(AccountOrDexId::Dex(dex_id.clone()), &ft1_asset_id).await;
+
+    // Without a staking contract, the engine takes no protocol fees, and the dex keeps them
+    assert_eq!(get_staking_contract().await, None);
+    assert!(
+        get_protocol_fee_balances(&dex_engine_contract)
+            .await
+            .is_empty()
+    );
+    let result = execute_operations(
+        &user1,
+        vec![swap_with_protocol_fee(&dex_id, &ft1_asset_id, 1_000, 100)],
+    )
+    .await;
+    assert_success(&result).unwrap();
+    assert!(
+        get_protocol_fee_balances(&dex_engine_contract)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        balance_on_engine(AccountOrDexId::Dex(dex_id.clone()), &ft1_asset_id).await,
+        dex_ft1 + 100
+    );
+    let result =
+        set_protocol_fee_route(&dex_engine_contract, &ft1_asset_id, &route_on_pool(0)).await;
+    assert!(format!("{result:?}").contains("No staking contract is set"));
+
+    // Only the engine's own account sets the staking contract, with 1 yoctoNEAR
+    let result = user1
+        .call(dex_engine_contract.id(), "set_staking_contract")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({ "staking_contract": staking_contract }))
+        .transact()
+        .await
+        .unwrap();
+    assert!(format!("{result:?}").contains("Method set_staking_contract is private"));
+    let result = dex_engine_contract
+        .as_account()
+        .call(dex_engine_contract.id(), "set_staking_contract")
+        .max_gas()
+        .args_json(json!({ "staking_contract": staking_contract }))
+        .transact()
+        .await
+        .unwrap();
+    assert!(
+        format!("{result:?}").contains("Requires attached deposit of exactly 1 yoctoNEAR"),
+        "{result:#?}"
+    );
+    let result = set_staking_contract(&dex_engine_contract, &staking_contract).await;
+    assert_success(&result).unwrap();
+    assert_eq!(get_staking_contract().await, Some(staking_contract.clone()));
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await,
+        HashMap::from([(staking_token.clone(), 0)])
+    );
+    // Routes end in the staking token, so it can't change
+    let result = set_staking_contract(
+        &dex_engine_contract,
+        &StakingContract {
+            account_id: user2.id().clone(),
+            token_id: ft2.id().clone(),
+        },
+    )
+    .await;
+    assert!(format!("{result:?}").contains("The staking token can't change"));
+
+    // A route swaps an asset other than the staking token, and ends in the staking token
+    let result =
+        set_protocol_fee_route(&dex_engine_contract, &staking_token, &route_on_pool(0)).await;
+    assert!(
+        format!("{result:?}")
+            .contains("Protocol fees in the staking token are sent without swapping")
+    );
+    let result = set_protocol_fee_route(
+        &dex_engine_contract,
+        &ft1_asset_id,
+        &ProtocolFeeRoute {
+            oracle_request: None,
+            swaps: Vec::new(),
+        },
+    )
+    .await;
+    assert!(format!("{result:?}").contains("The route must have at least one swap"));
+    let mut route_to_ft2 = route_on_pool(0);
+    route_to_ft2.swaps[0].asset_out = ft2_asset_id.clone();
+    let result = set_protocol_fee_route(&dex_engine_contract, &ft1_asset_id, &route_to_ft2).await;
+    assert!(format!("{result:?}").contains("The route must end in the staking token"));
+    let result = user1
+        .call(dex_engine_contract.id(), "set_protocol_fee_route")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({ "asset_id": ft1_asset_id, "route": route_on_pool(0) }))
+        .transact()
+        .await
+        .unwrap();
+    assert!(format!("{result:?}").contains("Method set_protocol_fee_route is private"));
+    let result = dex_engine_contract
+        .as_account()
+        .call(dex_engine_contract.id(), "set_protocol_fee_route")
+        .max_gas()
+        .args_json(json!({ "asset_id": ft1_asset_id, "route": route_on_pool(0) }))
+        .transact()
+        .await
+        .unwrap();
+    assert!(
+        format!("{result:?}").contains("Requires attached deposit of exactly 1 yoctoNEAR"),
+        "{result:#?}"
+    );
+    let result =
+        set_protocol_fee_route(&dex_engine_contract, &ft1_asset_id, &route_on_pool(0)).await;
+    assert_success(&result).unwrap();
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await,
+        HashMap::from([(staking_token.clone(), 0), (ft1_asset_id.clone(), 0)])
+    );
+
+    // Once ft1 has a route, the engine takes half of the dex's protocol fees in it, rounded down,
+    // out of the dex's balance, and it still takes none in ft2, which has no route
+    let result = execute_operations(
+        &user1,
+        vec![
+            swap_with_protocol_fee(&dex_id, &ft1_asset_id, 1_000, 101),
+            swap_with_protocol_fee(&dex_id, &ft2_asset_id, 1_000, 100),
+        ],
+    )
+    .await;
+    assert_success(&result).unwrap();
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await,
+        HashMap::from([(staking_token.clone(), 0), (ft1_asset_id.clone(), 50)])
+    );
+    assert_eq!(
+        balance_on_engine(AccountOrDexId::Dex(dex_id.clone()), &ft1_asset_id).await,
+        dex_ft1 + 100 + 51
+    );
+    assert_eq!(
+        balance_on_engine(AccountOrDexId::Account(user1.id().clone()), &ft1_asset_id).await,
+        user1_deposit - 100 - 101
+    );
+    assert_eq!(total_in_custody(&ft1_asset_id).await, ft1_in_custody);
+
+    // Anyone swaps the protocol fees in an asset with a route for the staking token, which stays
+    // in the protocol fees
+    let result = swap_protocol_fees(&ft2_asset_id).await;
+    assert!(format!("{result:?}").contains("have no route"));
+    let result = swap_protocol_fees(&ft1_asset_id).await;
+    assert_success(&result).unwrap();
+    let staking_tokens_bought = 50 * pool_liquidity.1 / (pool_liquidity.0 + 50);
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await,
+        HashMap::from([
+            (staking_token.clone(), staking_tokens_bought),
+            (ft1_asset_id.clone(), 0)
+        ])
+    );
+    assert_eq!(total_in_custody(&ft1_asset_id).await, ft1_in_custody);
+    let result = swap_protocol_fees(&ft1_asset_id).await;
+    assert!(format!("{result:?}").contains("No protocol fees in"));
+
+    // The staking contract can't take the protocol fees before it has code, so they stay
+    let staking_token_in_custody = total_in_custody(&staking_token).await;
+    let result = send_protocol_fees().await;
+    assert_success(&result).unwrap();
+    assert!(protocol_fees_sent(&result).is_empty());
+    assert!(format!("{result:?}").contains("The staking contract didn't take"));
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await[&staking_token],
+        staking_tokens_bought
+    );
+    assert_eq!(
+        total_in_custody(&staking_token).await,
+        staking_token_in_custody
+    );
+    assert_ft_balance(&user2, ft3.clone(), U128(0))
+        .await
+        .unwrap();
+
+    // Once it's the staking contract of mainnet, it takes them as revenue of what's locked in it,
+    // and they're out of the engine's custody
+    let result = user2
+        .deploy(&mainnet_code("stakeyourtears.intear.near").await)
+        .await
+        .unwrap();
+    assert!(result.is_success());
+    let result = user2
+        .call(user2.id(), "new")
+        .args_json(json!({ "token_id": ft3.id() }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let result = send_protocol_fees().await;
+    assert_success(&result).unwrap();
+    assert_eq!(
+        protocol_fees_sent(&result),
+        vec![(
+            user2.id().clone(),
+            staking_token.clone(),
+            staking_tokens_bought
+        )]
+    );
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await[&staking_token],
+        0
+    );
+    assert_eq!(
+        total_in_custody(&staking_token).await,
+        staking_token_in_custody - staking_tokens_bought
+    );
+    assert_ft_balance(&user2, ft3.clone(), U128(staking_tokens_bought))
+        .await
+        .unwrap();
+    assert_eq!(
+        user2
+            .view(user2.id(), "get_total_locked")
+            .await
+            .unwrap()
+            .json::<U128>()
+            .unwrap(),
+        U128(staking_tokens_bought)
+    );
+    let result = send_protocol_fees().await;
+    assert!(format!("{result:?}").contains("No protocol fees to send"));
+}
+
+#[tokio::test]
+async fn test_protocol_fee_swap_after_oracle_request() {
+    let oracle_fee = 10u128;
+    let rate = 2u128;
+    let dex_staking_token_liquidity = 1_000_000u128;
+    let user1_deposit = 10_000u128;
+    let request = b"rate of ft1 in ft3".to_vec();
+    let TestContext {
+        sandbox,
+        dex_engine_contract,
+        user1,
+        user2,
+        user3,
+        deployer,
+        ft1,
+        ft2,
+        ft3,
+        ..
+    } = setup_test_environment_on_own_sandbox(TestSetupConfig {
+        dex: Some(DexSetupConfig {
+            id: "dex".to_string(),
+            code: get_compiled_wasms().await.test_dex_wasm.clone(),
+            init_method: Some(("new".to_string(), vec![])),
+        }),
+        register_assets_for_all: true,
+        ft_storage_deposit_for_all: true,
+    })
+    .await;
+    let dex_id = DexId {
+        deployer: deployer.id().clone(),
+        id: "dex".to_string(),
+    };
+    let ft1_asset_id = AssetId::Nep141(ft1.id().clone());
+    let ft2_asset_id = AssetId::Nep141(ft2.id().clone());
+    let staking_token = AssetId::Nep141(ft3.id().clone());
+    let balance_on_engine = async |account: &near_workspaces::Account, asset_id: &AssetId| {
+        get_inner_asset_balance(
+            &dex_engine_contract,
+            AccountOrDexId::Account(account.id().clone()),
+            asset_id.clone(),
+        )
+        .await
+        .unwrap()
+        .map_or(0, |balance| balance.0)
+    };
+    let total_in_custody = async |asset_id: &AssetId| {
+        dex_engine_contract
+            .view("total_in_custody")
+            .args_json(json!({ "asset_id": asset_id }))
+            .await
+            .unwrap()
+            .json::<Option<U128>>()
+            .unwrap()
+            .map_or(0, |total| total.0)
+    };
+
+    // The dex pays swaps at the oracle's rate with ft3, and user1 has ft1 on the engine
+    let result = deployer
+        .call(ft3.id(), "ft_transfer_call")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({
+            "receiver_id": dex_engine_contract.id(),
+            "amount": U128(dex_staking_token_liquidity),
+            "msg": "",
+        }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let result = deployer
+        .call(dex_engine_contract.id(), "transfer_asset")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({
+            "to": AccountOrDexId::Dex(dex_id.clone()),
+            "asset_id": staking_token,
+            "amount": U128(dex_staking_token_liquidity),
+        }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let result = deployer
+        .call(ft1.id(), "ft_transfer")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({ "receiver_id": user1.id(), "amount": U128(user1_deposit) }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let result = user1
+        .call(ft1.id(), "ft_transfer_call")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({
+            "receiver_id": dex_engine_contract.id(),
+            "amount": U128(user1_deposit),
+            "msg": "",
+        }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+
+    // user3 takes the fees of the oracle, which it takes only in ft1
+    let oracle_key = create_oracle_key(
+        &dex_engine_contract,
+        &user3,
+        KeyType::ED25519,
+        NearToken::from_near(2),
+    )
+    .await;
+    let result = set_oracle_fees(
+        &dex_engine_contract,
+        &user3,
+        &oracle_key,
+        &[(ft1_asset_id.clone(), oracle_fee)],
+    )
+    .await;
+    assert_success(&result).unwrap();
+    let route_after_request = |request: Vec<u8>| ProtocolFeeRoute {
+        oracle_request: Some(ProtocolFeeOracleRequest {
+            oracle_key: oracle_key_handle(&oracle_key),
+            dex_id: dex_id.clone(),
+            request: Base64VecU8(request.clone()),
+        }),
+        swaps: vec![ProtocolFeeSwap {
+            dex_id: dex_id.clone(),
+            message: Base64VecU8(
+                near_sdk::borsh::to_vec(&SwapMessage::OracleRate {
+                    oracle_key: oracle_key_handle(&oracle_key),
+                    request,
+                })
+                .unwrap(),
+            ),
+            asset_out: staking_token.clone(),
+        }],
+    };
+    let result = set_staking_contract(
+        &dex_engine_contract,
+        &StakingContract {
+            account_id: user2.id().clone(),
+            token_id: ft3.id().clone(),
+        },
+    )
+    .await;
+    assert_success(&result).unwrap();
+
+    // The oracle's fee is paid in the asset that the route swaps, so the oracle takes fees in
+    // it, and its request is no longer than operations can make
+    let result = set_protocol_fee_route(
+        &dex_engine_contract,
+        &ft2_asset_id,
+        &route_after_request(request.clone()),
+    )
+    .await;
+    assert!(format!("{result:?}").contains("doesn't take fees in"));
+    let result = set_protocol_fee_route(
+        &dex_engine_contract,
+        &ft1_asset_id,
+        &route_after_request(vec![0; MAX_ORACLE_REQUEST_BYTES + 1]),
+    )
+    .await;
+    assert!(format!("{result:?}").contains("Request is more than"));
+    let result = set_protocol_fee_route(
+        &dex_engine_contract,
+        &ft1_asset_id,
+        &route_after_request(request.clone()),
+    )
+    .await;
+    assert_success(&result).unwrap();
+
+    // The engine takes 100 ft1 of protocol fees, which after the oracle's fee aren't more than 10
+    // times it, so they aren't swapped
+    let collect_protocol_fees = async || {
+        let result = user1
+            .call(dex_engine_contract.id(), "execute_operations")
+            .max_gas()
+            .deposit(NearToken::from_yoctonear(1))
+            .args_json(json!({
+                "operations": [swap_with_protocol_fee(&dex_id, &ft1_asset_id, 1_000, 200)],
+            }))
+            .transact()
+            .await
+            .unwrap();
+        assert_success(&result).unwrap();
+    };
+    let start_swap = async || {
+        user1
+            .call(dex_engine_contract.id(), "swap_protocol_fees")
+            .max_gas()
+            .args_json(json!({ "asset_id": ft1_asset_id }))
+            .transact_async()
+            .await
+            .unwrap()
+    };
+    let protocol_fees_in =
+        async |asset_id: &AssetId| get_protocol_fee_balances(&dex_engine_contract).await[asset_id];
+    collect_protocol_fees().await;
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 100);
+    let result = user1
+        .call(dex_engine_contract.id(), "swap_protocol_fees")
+        .max_gas()
+        .args_json(json!({ "asset_id": ft1_asset_id }))
+        .transact()
+        .await
+        .unwrap();
+    assert!(
+        format!("{result:?}")
+            .contains("Swap amount should be at least 10x higher than the oracle fee")
+    );
+    collect_protocol_fees().await;
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 200);
+    let ft1_in_custody = total_in_custody(&ft1_asset_id).await;
+
+    // While the swap waits for the oracle, the protocol fees and the oracle's fee are taken out,
+    // and if it doesn't respond in time, they go back
+    let waiting = start_swap().await;
+    waiting_for_oracle_request(&sandbox, &[&waiting], &request).await;
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 0);
+    sandbox.fast_forward(250).await.unwrap();
+    let result = waiting.await.unwrap();
+    assert_success(&result).unwrap();
+    assert!(format!("{result:?}").contains("Oracle didn't respond in time"));
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 200);
+    assert_eq!(balance_on_engine(&user3, &ft1_asset_id).await, 0);
+
+    // If the swaps fail with the oracle's response, it takes its fee, and the rest goes back
+    let waiting = start_swap().await;
+    let nonces = waiting_for_oracle_request(&sandbox, &[&waiting], &request).await;
+    let outcome = oracle_respond(
+        &sandbox,
+        &dex_engine_contract,
+        &oracle_key,
+        &request,
+        b"not a rate".to_vec(),
+        nonces,
+    )
+    .await;
+    assert_gas_key_call_success(&outcome).unwrap();
+    let result = waiting.await.unwrap();
+    assert_success(&result).unwrap();
+    assert!(
+        format!("{result:?}").contains("Swapping protocol fees after the oracle request failed")
+    );
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 200 - oracle_fee);
+    assert_eq!(balance_on_engine(&user3, &ft1_asset_id).await, oracle_fee);
+
+    // And if they run, the oracle takes its fee, and the rest is swapped at its rate
+    let waiting = start_swap().await;
+    let nonces = waiting_for_oracle_request(&sandbox, &[&waiting], &request).await;
+    let outcome = oracle_respond(
+        &sandbox,
+        &dex_engine_contract,
+        &oracle_key,
+        &request,
+        near_sdk::borsh::to_vec(&rate).unwrap(),
+        nonces,
+    )
+    .await;
+    assert_gas_key_call_success(&outcome).unwrap();
+    let result = waiting.await.unwrap();
+    assert_success(&result).unwrap();
+    let swapped = 200 - 2 * oracle_fee;
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 0);
+    assert_eq!(protocol_fees_in(&staking_token).await, swapped * rate);
+    assert_eq!(
+        balance_on_engine(&user3, &ft1_asset_id).await,
+        2 * oracle_fee
+    );
+    assert_eq!(total_in_custody(&ft1_asset_id).await, ft1_in_custody);
+}
+
+/// The borsh of what a view of `dex_id` returns
+async fn dex_view_bytes(
+    dex_engine_contract: &Contract,
+    dex_id: &DexId,
+    method: &str,
+    args: Vec<u8>,
+) -> Vec<u8> {
+    dex_engine_contract
+        .view("dex_view")
+        .args_json(json!({
+            "dex_id": dex_id,
+            "method": method,
+            "args": Base64VecU8(args),
+        }))
+        .await
+        .unwrap()
+        .json::<Base64VecU8>()
+        .unwrap()
+        .0
+}
+
+/// The borsh of every pool of an xyk or amp dex, which both view by pool ID
+async fn pool_views(dex_engine_contract: &Contract, dex_id: &DexId) -> Vec<Vec<u8>> {
+    let pool_count: u32 = near_sdk::borsh::from_slice(
+        &dex_view_bytes(dex_engine_contract, dex_id, "get_pool_count", vec![]).await,
+    )
+    .unwrap();
+    assert!(pool_count > 0, "{dex_id} has no pools");
+    let mut pools = Vec::new();
+    for pool_id in 0..pool_count {
+        pools.push(
+            dex_view_bytes(
+                dex_engine_contract,
+                dex_id,
+                "get_pool",
+                near_sdk::borsh::to_vec(&pool_id).unwrap(),
+            )
+            .await,
+        );
+    }
+    pools
+}
+
+/// The pools of xyk `views`, without the fees of a swap at the time of the view, which fee
+/// schedules change
+fn xyk_pools(views: &[Vec<u8>]) -> Vec<Option<xyk_dex_types::PoolView>> {
+    views
+        .iter()
+        .map(|view| {
+            let mut pool: Option<xyk_dex_types::PoolView> =
+                near_sdk::borsh::from_slice(view).unwrap();
+            if let Some(
+                xyk_dex_types::PoolView::Private { fees, .. }
+                | xyk_dex_types::PoolView::Public { fees, .. }
+                | xyk_dex_types::PoolView::Launch { fees, .. },
+            ) = &mut pool
+            {
+                fees.receivers.clear();
+            }
+            pool
+        })
+        .collect()
+}
+
+fn amp_pools(views: &[Vec<u8>]) -> Vec<Option<amp_dex_types::PoolView>> {
+    views
+        .iter()
+        .map(|view| near_sdk::borsh::from_slice(view).unwrap())
+        .collect()
+}
+
+fn assert_same_pools<Pool: PartialEq + std::fmt::Debug>(pools: Vec<Pool>, expected: Vec<Pool>) {
+    assert_eq!(pools.len(), expected.len());
+    for (pool_id, (pool, expected)) in pools.iter().zip(&expected).enumerate() {
+        assert_eq!(pool, expected, "Pool {pool_id}");
+    }
+}
+
+#[tokio::test]
+async fn test_protocol_fee_migration_of_mainnet_state() {
+    let sandbox = near_workspaces::sandbox().await.unwrap();
+    let [
+        dex_engine_contract,
+        staking_token_contract,
+        staking_contract,
+    ] = import_mainnet_contracts(
+        &sandbox,
+        [
+            "dex.intear.near",
+            "token.intear.near",
+            "stakeyourtears.intear.near",
+        ],
+    )
+    .await;
+    // The owner of the dexes, which is the trusted code deployer of the engine
+    let owner = mainnet_account(&sandbox, &"slimedragon.near".parse().unwrap()).await;
+    let xyk_dex_id = DexId {
+        deployer: owner.id().clone(),
+        id: "xyk".to_string(),
+    };
+    let amp_dex_id = DexId {
+        deployer: owner.id().clone(),
+        id: "amp".to_string(),
+    };
+    let staking_token = AssetId::Nep141(staking_token_contract.id().clone());
+    let usdc_asset_id: AssetId =
+        "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1"
+            .parse()
+            .unwrap();
+    let usdt_asset_id: AssetId = "nep141:usdt.tether-token.near".parse().unwrap();
+    // The xyk pool of NEAR and the staking token, the amp pool of NEAR and USDC that an oracle
+    // rates, and the amp pool of USDt and USDC with a fixed price
+    let near_staking_token_pool_id = xyk_dex_types::PoolId::new(274);
+    let near_usdc_pool_id = amp_dex_types::PoolId::new(0);
+    let usdt_usdc_pool_id = amp_dex_types::PoolId::new(1);
+    let fee_discount_signer_before_migration = get_fee_discount_signer(&dex_engine_contract).await;
+    let xyk_pools_before_migration = pool_views(&dex_engine_contract, &xyk_dex_id).await;
+    let amp_pools_before_migration = pool_views(&dex_engine_contract, &amp_dex_id).await;
+    let total_storage_balances = async || {
+        near_sdk::serde_json::to_value(
+            get_total_storage_balances(&dex_engine_contract)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let total_in_custody = async |asset_id: &AssetId| {
+        dex_engine_contract
+            .view("total_in_custody")
+            .args_json(json!({ "asset_id": asset_id }))
+            .await
+            .unwrap()
+            .json::<Option<U128>>()
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let near_usdc_pool = async || {
+        near_sdk::borsh::from_slice::<Option<amp_dex_types::PoolView>>(
+            &dex_view_bytes(
+                &dex_engine_contract,
+                &amp_dex_id,
+                "get_pool",
+                near_sdk::borsh::to_vec(&near_usdc_pool_id).unwrap(),
+            )
+            .await,
+        )
+        .unwrap()
+        .unwrap()
+    };
+
+    // A trader with NEAR on the engine
+    let trader = sandbox.dev_create_account().await.unwrap();
+    for (method, args, deposit) in [
+        ("storage_deposit", json!({}), NearToken::from_near(1)),
+        (
+            "register_assets",
+            json!({ "asset_ids": [AssetId::Near, staking_token, usdc_asset_id, usdt_asset_id] }),
+            NearToken::from_yoctonear(1),
+        ),
+        ("deposit_near", json!({}), NearToken::from_near(80)),
+    ] {
+        let result = trader
+            .call(dex_engine_contract.id(), method)
+            .max_gas()
+            .deposit(deposit)
+            .args_json(args)
+            .transact()
+            .await
+            .unwrap();
+        assert_success(&result).unwrap();
+    }
+    let near_for_staking_token_message = Base64VecU8(
+        near_sdk::borsh::to_vec(&xyk_dex_types::SwapArgs::single_pool(
+            near_staking_token_pool_id,
+        ))
+        .unwrap(),
+    );
+    let near_in =
+        SwapRequestAmount::ExactIn(TokenAmount::new(NearToken::from_near(20).as_yoctonear()));
+    let simulate_swap_for_staking_token = async || {
+        dex_engine_contract
+            .view("simulate_swap_simple")
+            .args_json(json!({
+                "dex_id": xyk_dex_id,
+                "message": near_for_staking_token_message,
+                "trader": trader.id(),
+                "asset_in": AssetId::Near,
+                "asset_out": staking_token,
+                "amount": near_in,
+            }))
+            .await
+            .unwrap()
+            .json::<(U128, U128)>()
+            .unwrap()
+            .1
+            .0
+    };
+    let trader_balance = async |asset_id: &AssetId| {
+        get_inner_asset_balance(
+            &dex_engine_contract,
+            AccountOrDexId::Account(trader.id().clone()),
+            asset_id.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+    };
+    let swap_for_staking_token = async || {
+        let balance_before = trader_balance(&staking_token).await;
+        let result = trader
+            .call(dex_engine_contract.id(), "execute_operations")
+            .max_gas()
+            .deposit(NearToken::from_yoctonear(1))
+            .args_json(json!({
+                "operations": [Operation::SwapSimple {
+                    dex_id: xyk_dex_id.clone(),
+                    message: near_for_staking_token_message.clone(),
+                    asset_in: AssetId::Near,
+                    asset_out: staking_token.clone(),
+                    amount: SwapOperationAmount::Amount(near_in),
+                    constraint: None,
+                    quote_improvement_fee: None,
+                }],
+            }))
+            .transact()
+            .await
+            .unwrap();
+        assert_success(&result).unwrap();
+        trader_balance(&staking_token).await - balance_before
+    };
+
+    let total_storage_balances_before_migration = total_storage_balances().await;
+
+    // The engine of this checkout, as `engine upgrade deploy` deploys it: the old code stores the
+    // chunks, and migrate runs on the new code in the receipt that deploys it
+    let result = deploy_code_in_chunks(
+        &dex_engine_contract,
+        &get_compiled_wasms().await.contract_wasm,
+        700_000,
+        "migrate",
+        b"{}",
+    )
+    .await;
+    assert_success(&result).unwrap();
+    create_translator(&dex_engine_contract).await;
+    // The engine reads the state that it had, and the dexes still read theirs
+    assert_eq!(
+        get_fee_discount_signer(&dex_engine_contract).await,
+        fee_discount_signer_before_migration
+    );
+    assert_eq!(
+        dex_engine_contract
+            .view("get_trusted_code_deployer")
+            .await
+            .unwrap()
+            .json::<AccountId>()
+            .unwrap(),
+        *owner.id()
+    );
+    assert!(!is_paused(&dex_engine_contract).await.unwrap());
+    assert_eq!(
+        total_storage_balances().await,
+        total_storage_balances_before_migration
+    );
+    assert_same_pools(
+        xyk_pools(&pool_views(&dex_engine_contract, &xyk_dex_id).await),
+        xyk_pools(&xyk_pools_before_migration),
+    );
+    assert_same_pools(
+        amp_pools(&pool_views(&dex_engine_contract, &amp_dex_id).await),
+        amp_pools(&amp_pools_before_migration),
+    );
+    // It takes no protocol fees until it has a staking contract
+    assert_eq!(
+        dex_engine_contract
+            .view("get_staking_contract")
+            .await
+            .unwrap()
+            .json::<Option<StakingContract>>()
+            .unwrap(),
+        None
+    );
+    assert!(
+        get_protocol_fee_balances(&dex_engine_contract)
+            .await
+            .is_empty()
+    );
+    // The code of the dexes on mainnet, which returns no protocol fees, still swaps
+    let expected_out = simulate_swap_for_staking_token().await;
+    assert_eq!(swap_for_staking_token().await, expected_out);
+    assert!(
+        get_protocol_fee_balances(&dex_engine_contract)
+            .await
+            .is_empty()
+    );
+    let xyk_pools_before_deploy = pool_views(&dex_engine_contract, &xyk_dex_id).await;
+    let amp_pools_before_deploy = pool_views(&dex_engine_contract, &amp_dex_id).await;
+
+    // What `xyk deploy` and `amp deploy` send: a top-up of the dex's storage balance for the codes,
+    // and the code with its swap code
+    let wasms = get_compiled_wasms().await;
+    for (dex_id, code, swap_code) in [
+        (&xyk_dex_id, &wasms.xyk_dex_wasm, &wasms.xyk_dex_swap_wasm),
+        (&amp_dex_id, &wasms.amp_dex_wasm, &wasms.amp_dex_swap_wasm),
+    ] {
+        let result = owner
+            .batch(dex_engine_contract.id())
+            .call(
+                Function::new("dex_storage_deposit")
+                    .args_json(json!({ "dex_id": dex_id }))
+                    .deposit(NearToken::from_near(5))
+                    .gas(Gas::from_tgas(10)),
+            )
+            .call(
+                Function::new("deploy_dex_code")
+                    .args_json(json!({
+                        "last_part_of_id": dex_id.id,
+                        "code_base64": BASE64_STANDARD.encode(code),
+                        "swap_code_base64": BASE64_STANDARD.encode(swap_code),
+                    }))
+                    .deposit(NearToken::from_yoctonear(1))
+                    .gas(Gas::from_tgas(980)),
+            )
+            .transact()
+            .await
+            .unwrap();
+        assert_success(&result).unwrap();
+    }
+    assert_same_pools(
+        xyk_pools(&pool_views(&dex_engine_contract, &xyk_dex_id).await),
+        xyk_pools(&xyk_pools_before_deploy),
+    );
+    assert_same_pools(
+        amp_pools(&pool_views(&dex_engine_contract, &amp_dex_id).await),
+        amp_pools(&amp_pools_before_deploy),
+    );
+
+    // The setup after the upgrade: protocol fees go to the staking contract, NEAR is swapped for
+    // the staking token on the xyk pool, and USDC and USDt for NEAR on the amp pools first, after
+    // asking the oracle of the NEAR and USDC pool for its prices
+    let result = set_staking_contract(
+        &dex_engine_contract,
+        &StakingContract {
+            account_id: staking_contract.id().clone(),
+            token_id: staking_token_contract.id().clone(),
+        },
+    )
+    .await;
+    assert_success(&result).unwrap();
+    let near_for_staking_token = ProtocolFeeSwap {
+        dex_id: xyk_dex_id.clone(),
+        message: near_for_staking_token_message.clone(),
+        asset_out: staking_token.clone(),
+    };
+    let route_through_amp_pools =
+        |oracle_key: &near_sdk::PublicKeyHandle, pool_ids: Vec<amp_dex_types::PoolId>| {
+            ProtocolFeeRoute {
+                oracle_request: Some(ProtocolFeeOracleRequest {
+                    oracle_key: oracle_key.clone(),
+                    dex_id: amp_dex_id.clone(),
+                    request: Base64VecU8(
+                        near_sdk::borsh::to_vec(&amp_dex_types::PricesRequest::of_pools([(
+                            &AssetId::Near,
+                            &usdc_asset_id,
+                        )]))
+                        .unwrap(),
+                    ),
+                }),
+                swaps: vec![
+                    ProtocolFeeSwap {
+                        dex_id: amp_dex_id.clone(),
+                        message: Base64VecU8(
+                            near_sdk::borsh::to_vec(&amp_dex_types::SwapArgs {
+                                routes: vec![amp_dex_types::SwapRoute {
+                                    fraction: amp_dex_types::FULL_ROUTE_FRACTION,
+                                    pool_ids,
+                                }],
+                            })
+                            .unwrap(),
+                        ),
+                        asset_out: AssetId::Near,
+                    },
+                    near_for_staking_token.clone(),
+                ],
+            }
+        };
+    let set_routes_through_amp_pools = async |oracle_key: &near_sdk::PublicKeyHandle| {
+        for (asset_id, pool_ids) in [
+            (&usdc_asset_id, vec![near_usdc_pool_id]),
+            (&usdt_asset_id, vec![usdt_usdc_pool_id, near_usdc_pool_id]),
+        ] {
+            let result = set_protocol_fee_route(
+                &dex_engine_contract,
+                asset_id,
+                &route_through_amp_pools(oracle_key, pool_ids),
+            )
+            .await;
+            assert_success(&result).unwrap();
+        }
+    };
+    let result = set_protocol_fee_route(
+        &dex_engine_contract,
+        &AssetId::Near,
+        &ProtocolFeeRoute {
+            oracle_request: None,
+            swaps: vec![near_for_staking_token.clone()],
+        },
+    )
+    .await;
+    assert_success(&result).unwrap();
+    let amp_dex_types::PoolRateSource::Oracle {
+        key: mainnet_oracle_key,
+        ..
+    } = near_usdc_pool().await.rate_source
+    else {
+        panic!("Pool {near_usdc_pool_id} of {amp_dex_id} has no oracle");
+    };
+    set_routes_through_amp_pools(&mainnet_oracle_key).await;
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await,
+        HashMap::from([
+            (AssetId::Near, 0),
+            (usdc_asset_id.clone(), 0),
+            (usdt_asset_id.clone(), 0),
+            (staking_token.clone(), 0),
+        ])
+    );
+
+    // Swaps take protocol fees in NEAR, which are swapped for the staking token on the xyk pool
+    let expected_out = simulate_swap_for_staking_token().await;
+    assert_eq!(swap_for_staking_token().await, expected_out);
+    assert!(get_protocol_fee_balances(&dex_engine_contract).await[&AssetId::Near] > 0);
+    let result = trader
+        .call(dex_engine_contract.id(), "swap_protocol_fees")
+        .max_gas()
+        .args_json(json!({ "asset_id": AssetId::Near }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let staking_tokens_of_near =
+        get_protocol_fee_balances(&dex_engine_contract).await[&staking_token];
+    assert!(staking_tokens_of_near > 0);
+
+    // The sandbox has no key of the mainnet oracle, so one of the test's rates the NEAR and USDC
+    // pool, and responds to the requests of the routes of USDC and USDt instead
+    let oracle_key = create_oracle_key(
+        &dex_engine_contract,
+        &owner,
+        KeyType::ED25519,
+        NearToken::from_near(2),
+    )
+    .await;
+    let result = owner
+        .call(dex_engine_contract.id(), "storage_deposit")
+        .max_gas()
+        .deposit(NearToken::from_near(1))
+        .args_json(json!({}))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let result = owner
+        .call(dex_engine_contract.id(), "register_assets")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({ "asset_ids": [AssetId::Near, usdc_asset_id, usdt_asset_id] }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    let result = set_oracle_fees(
+        &dex_engine_contract,
+        &owner,
+        &oracle_key,
+        &[
+            (AssetId::Near, 0),
+            (usdc_asset_id.clone(), 0),
+            (usdt_asset_id.clone(), 0),
+        ],
+    )
+    .await;
+    assert_success(&result).unwrap();
+    let result = owner
+        .call(dex_engine_contract.id(), "dex_call")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({
+            "dex_id": amp_dex_id,
+            "method": "set_oracle_key",
+            "args": Base64VecU8(
+                near_sdk::borsh::to_vec(&amp_dex_types::SetOracleKeyArgs {
+                    pool_id: near_usdc_pool_id,
+                    oracle_key: oracle_key_handle(&oracle_key),
+                })
+                .unwrap()
+            ),
+            "attached_assets": {},
+        }))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    set_routes_through_amp_pools(&oracle_key_handle(&oracle_key)).await;
+    // The oracle responds with the pool's last price of NEAR in USDC
+    let amp_dex_types::PoolRateSource::Oracle { last_price, .. } =
+        near_usdc_pool().await.rate_source
+    else {
+        panic!("Pool {near_usdc_pool_id} of {amp_dex_id} has no oracle");
+    };
+    let prices = amp_dex_types::PricesResponse {
+        exchanges: ["binance", "kraken", "okx"]
+            .map(|exchange| amp_dex_types::ExchangePrices {
+                exchange: exchange.to_string(),
+                prices: vec![last_price, "1".parse().unwrap()],
+            })
+            .to_vec(),
+    };
+    let prices_request = near_sdk::borsh::to_vec(&amp_dex_types::PricesRequest::of_pools([(
+        &AssetId::Near,
+        &usdc_asset_id,
+    )]))
+    .unwrap();
+    let respond_with_prices = async |waiting: TransactionStatus| {
+        let nonces = waiting_for_oracle_request(&sandbox, &[&waiting], &prices_request).await;
+        let outcome = oracle_respond(
+            &sandbox,
+            &dex_engine_contract,
+            &oracle_key,
+            &prices_request,
+            near_sdk::borsh::to_vec(&prices).unwrap(),
+            nonces,
+        )
+        .await;
+        assert_gas_key_call_success(&outcome).unwrap();
+        waiting.await.unwrap()
+    };
+
+    // The trader swaps NEAR for USDt on both amp pools, and some of it back for USDC, which
+    // takes protocol fees in USDC and USDt
+    let usdt_back = 10u128.pow(6);
+    let waiting = trader
+        .call(dex_engine_contract.id(), "execute_operations")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({
+            "operations": [
+                Operation::OracleRequest {
+                    oracle_key: oracle_key_handle(&oracle_key),
+                    dex_id: amp_dex_id.clone(),
+                    request: Base64VecU8(prices_request.clone()),
+                    fee: (AssetId::Near, TokenAmount::new(0)),
+                    swap: None,
+                    rescue_address: None,
+                },
+                Operation::SwapSimple {
+                    dex_id: amp_dex_id.clone(),
+                    message: Base64VecU8(
+                        near_sdk::borsh::to_vec(&amp_dex_types::SwapArgs {
+                            routes: vec![amp_dex_types::SwapRoute {
+                                fraction: amp_dex_types::FULL_ROUTE_FRACTION,
+                                pool_ids: vec![near_usdc_pool_id, usdt_usdc_pool_id],
+                            }],
+                        })
+                        .unwrap(),
+                    ),
+                    asset_in: AssetId::Near,
+                    asset_out: usdt_asset_id.clone(),
+                    amount: SwapOperationAmount::Amount(near_in),
+                    constraint: None,
+                    quote_improvement_fee: None,
+                },
+                Operation::SwapSimple {
+                    dex_id: amp_dex_id.clone(),
+                    message: Base64VecU8(
+                        near_sdk::borsh::to_vec(&amp_dex_types::SwapArgs::single_pool(
+                            usdt_usdc_pool_id,
+                        ))
+                        .unwrap(),
+                    ),
+                    asset_in: usdt_asset_id.clone(),
+                    asset_out: usdc_asset_id.clone(),
+                    amount: SwapOperationAmount::Amount(SwapRequestAmount::ExactIn(
+                        TokenAmount::new(usdt_back),
+                    )),
+                    constraint: None,
+                    quote_improvement_fee: None,
+                },
+            ],
+        }))
+        .transact_async()
+        .await
+        .unwrap();
+    let result = respond_with_prices(waiting).await;
+    assert_success(&result).unwrap();
+    let balances = get_protocol_fee_balances(&dex_engine_contract).await;
+    assert!(balances[&usdc_asset_id] > 0 && balances[&usdt_asset_id] > 0);
+
+    // The protocol fees in USDt and USDC are swapped for the staking token once the oracle
+    // responds to the routes' requests
+    for asset_id in [&usdt_asset_id, &usdc_asset_id] {
+        let staking_tokens_before =
+            get_protocol_fee_balances(&dex_engine_contract).await[&staking_token];
+        let waiting = trader
+            .call(dex_engine_contract.id(), "swap_protocol_fees")
+            .max_gas()
+            .args_json(json!({ "asset_id": asset_id }))
+            .transact_async()
+            .await
+            .unwrap();
+        let result = respond_with_prices(waiting).await;
+        assert_success(&result).unwrap();
+        assert!(
+            get_protocol_fee_balances(&dex_engine_contract).await[&staking_token]
+                > staking_tokens_before
+        );
+    }
+
+    // The staking contract takes the staking token as revenue of what's locked in it
+    let staking_tokens = get_protocol_fee_balances(&dex_engine_contract).await[&staking_token];
+    let total_locked = async || {
+        staking_contract
+            .view("get_total_locked")
+            .await
+            .unwrap()
+            .json::<U128>()
+            .unwrap()
+            .0
+    };
+    let staking_contract_tokens = async || {
+        staking_token_contract
+            .view("ft_balance_of")
+            .args_json(json!({ "account_id": staking_contract.id() }))
+            .await
+            .unwrap()
+            .json::<U128>()
+            .unwrap()
+            .0
+    };
+    let total_locked_before = total_locked().await;
+    let staking_contract_tokens_before = staking_contract_tokens().await;
+    let staking_token_in_custody = total_in_custody(&staking_token).await;
+    let result = trader
+        .call(dex_engine_contract.id(), "send_protocol_fees")
+        .max_gas()
+        .args_json(json!({}))
+        .transact()
+        .await
+        .unwrap();
+    assert_success(&result).unwrap();
+    assert_eq!(
+        protocol_fees_sent(&result),
+        vec![(
+            staking_contract.id().clone(),
+            staking_token.clone(),
+            staking_tokens
+        )]
+    );
+    assert_eq!(total_locked().await, total_locked_before + staking_tokens);
+    assert_eq!(
+        staking_contract_tokens().await,
+        staking_contract_tokens_before + staking_tokens
+    );
+    assert_eq!(
+        total_in_custody(&staking_token).await,
+        staking_token_in_custody - staking_tokens
+    );
+    assert_eq!(
+        get_protocol_fee_balances(&dex_engine_contract).await[&staking_token],
+        0
+    );
 }

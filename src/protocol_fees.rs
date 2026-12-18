@@ -20,8 +20,8 @@ use crate::{
     call_events::CallEvents,
     internal_operations::TradeAccount,
     oracle::{
-        GAS_FOR_AFTER_ORACLE_OPERATIONS, MAX_ORACLE_RESPONSE_BYTES, OracleFee,
-        OracleRequestOutcome, oracle_yield_id,
+        GAS_FOR_AFTER_ORACLE_OPERATIONS, MAX_ORACLE_REQUEST_BYTES, MAX_ORACLE_RESPONSE_BYTES,
+        OracleFee, OracleRequestOutcome, oracle_yield_id,
     },
 };
 
@@ -35,6 +35,7 @@ impl DexEngine {
     #[payable]
     #[private]
     pub fn set_staking_contract(&mut self, staking_contract: StakingContract) {
+        near_sdk::assert_one_yocto();
         if let Some(current) = &self.staking_contract {
             expect!(
                 current.token_id == staking_contract.token_id,
@@ -55,6 +56,7 @@ impl DexEngine {
     #[payable]
     #[private]
     pub fn set_protocol_fee_route(&mut self, asset_id: AssetId, route: ProtocolFeeRoute) {
+        near_sdk::assert_one_yocto();
         let Some(staking_contract) = &self.staking_contract else {
             panic!("No staking contract is set");
         };
@@ -73,13 +75,11 @@ impl DexEngine {
         );
         if let Some(oracle_request) = &route.oracle_request {
             expect!(
-                oracle_request.fee_asset_id == asset_id
-                    || self
-                        .protocol_fee_balances
-                        .contains_key(&oracle_request.fee_asset_id),
-                "The oracle's fee is paid from protocol fees, which aren't taken in {}",
-                oracle_request.fee_asset_id
+                oracle_request.request.0.len() <= MAX_ORACLE_REQUEST_BYTES,
+                "Request is more than {MAX_ORACLE_REQUEST_BYTES} bytes"
             );
+            // Fails if the oracle doesn't take fees in the asset that the route swaps
+            self.internal_oracle_fee(&oracle_request.oracle_key, &asset_id);
         }
         if !self.protocol_fee_balances.contains_key(&asset_id) {
             self.protocol_fee_balances
@@ -90,16 +90,15 @@ impl DexEngine {
 
     /// Swap the protocol fees in `asset_id`, for the staking token, which stays in the protocol fees
     /// until `send_protocol_fees`. When the route makes an oracle request, its fee is paid from the
-    /// protocol fees, and the swaps run once the oracle responds.
+    /// protocol fees in `asset_id`, and the swaps run once the oracle responds.
     pub fn swap_protocol_fees(&mut self, asset_id: AssetId) {
         self.assert_not_paused();
         let Some(route) = self.protocol_fee_routes.get(&asset_id).cloned() else {
             panic!("Protocol fees in {asset_id} have no route");
         };
         let oracle_fee = route.oracle_request.as_ref().map(|oracle_request| {
-            let oracle_fee =
-                self.internal_oracle_fee(&oracle_request.oracle_key, &oracle_request.fee_asset_id);
-            self.internal_decrease_protocol_fees(&oracle_fee.asset_id, oracle_fee.amount);
+            let oracle_fee = self.internal_oracle_fee(&oracle_request.oracle_key, &asset_id);
+            self.internal_decrease_protocol_fees(&asset_id, oracle_fee.amount);
             oracle_fee
         });
         let amount_in = self.protocol_fee_balance(&asset_id);

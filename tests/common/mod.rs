@@ -1,10 +1,10 @@
 #![allow(unused)]
 
 use intear_dex::storage_management::TotalStorageBalances;
-use intear_dex_common::{AssetId, DexId};
+use intear_dex_common::{AssetId, DexId, TokenAmount};
 use intear_dex_types::{
     AccountOrDexId, FeeDiscount, FeeDiscountSignaturePayload, IntearDexEvent, Operation,
-    OracleResponseSignaturePayload, SignedFeeDiscount,
+    OracleResponseSignaturePayload, ProtocolFeeRoute, SignedFeeDiscount, StakingContract,
 };
 use near_contract_standards::storage_management::StorageBalance;
 use near_crypto::{KeyType, SecretKey, Signature};
@@ -684,7 +684,7 @@ pub async fn create_translator(dex_engine_contract: &Contract) {
 /// Set up the test environment around dex.intear.near with its mainnet state.
 pub async fn setup_test_environment_with_mainnet_engine(config: TestSetupConfig) -> TestContext {
     let sandbox = near_workspaces::sandbox().await.unwrap();
-    let (dex_engine_contract, _) = import_mainnet_engine(&sandbox).await;
+    let [dex_engine_contract] = import_mainnet_contracts(&sandbox, ["dex.intear.near"]).await;
     // The dexes of this repo need its engine, which migrates the mainnet state
     let result = deploy_code_in_chunks(
         &dex_engine_contract,
@@ -958,48 +958,64 @@ pub async fn mainnet() -> Worker<Mainnet> {
         .unwrap()
 }
 
-/// Import dex.intear.near into the sandbox with its code and all of its
-/// state on mainnet, as of the latest block, which it returns too
-pub async fn import_mainnet_engine(
+/// The code that `account_id` has on mainnet now
+pub async fn mainnet_code(account_id: &str) -> Vec<u8> {
+    mainnet()
+        .await
+        .view_code(&account_id.parse().unwrap())
+        .await
+        .unwrap()
+}
+
+/// Import contracts of mainnet into the sandbox with their code and all of their state, as of
+/// the latest block
+pub async fn import_mainnet_contracts<const COUNT: usize>(
     sandbox: &Worker<Sandbox>,
-) -> (Contract, HashMap<Vec<u8>, Vec<u8>>) {
-    let dex_engine_id: AccountId = "dex.intear.near".parse().unwrap();
+    account_ids: [&str; COUNT],
+) -> [Contract; COUNT] {
     let mainnet = mainnet().await;
     let block_height = mainnet.view_block().await.unwrap().height();
-    let mainnet_state = mainnet
-        .view_state(&dex_engine_id)
-        .block_height(block_height)
-        .await
-        .unwrap();
-    let dex_engine_contract = sandbox
-        .import_contract(&dex_engine_id, &mainnet)
-        .block_height(block_height)
-        .transact()
-        .await
-        .unwrap();
-    let mut batches = Vec::new();
-    let mut current_batch = Vec::new();
-    let mut current_batch_size: usize = 0;
-    const MAX_BATCH_SIZE: usize = 50000;
-    for (key, value) in mainnet_state.iter() {
-        current_batch.push((key.as_slice(), value.as_slice()));
-        current_batch_size += 40 + key.len() + value.len();
-        if current_batch_size >= MAX_BATCH_SIZE {
-            batches.push(current_batch);
-            current_batch = Vec::new();
-            current_batch_size = 0;
-        }
-    }
-    batches.push(current_batch);
-    for batch in batches {
-        sandbox
-            .patch(&dex_engine_id)
-            .states(batch)
+    let mut contracts = Vec::new();
+    for account_id in account_ids {
+        let account_id: AccountId = account_id.parse().unwrap();
+        let mainnet_state = mainnet
+            .view_state(&account_id)
+            .block_height(block_height)
+            .await
+            .unwrap();
+        let contract = sandbox
+            .import_contract(&account_id, &mainnet)
+            .block_height(block_height)
             .transact()
             .await
             .unwrap();
+        let mut batches = Vec::new();
+        let mut current_batch = Vec::new();
+        let mut current_batch_size: usize = 0;
+        const MAX_BATCH_SIZE: usize = 50000;
+        for (key, value) in mainnet_state.iter() {
+            current_batch.push((key.as_slice(), value.as_slice()));
+            current_batch_size += 40 + key.len() + value.len();
+            if current_batch_size >= MAX_BATCH_SIZE {
+                batches.push(current_batch);
+                current_batch = Vec::new();
+                current_batch_size = 0;
+            }
+        }
+        batches.push(current_batch);
+        for batch in batches {
+            sandbox
+                .patch(&account_id)
+                .states(batch)
+                .transact()
+                .await
+                .unwrap();
+        }
+        contracts.push(contract);
     }
-    (dex_engine_contract, mainnet_state)
+    contracts
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("One contract is imported for each account id"))
 }
 
 /// An account of mainnet in the sandbox, with NEAR and a key of the test's
@@ -1414,6 +1430,51 @@ pub async fn set_oracle_fees(
         .transact()
         .await
         .unwrap()
+}
+
+/// Set where the engine sends protocol fees, as the engine itself
+pub async fn set_staking_contract(
+    dex_engine_contract: &Contract,
+    staking_contract: &StakingContract,
+) -> ExecutionFinalResult {
+    dex_engine_contract
+        .as_account()
+        .call(dex_engine_contract.id(), "set_staking_contract")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({ "staking_contract": staking_contract }))
+        .transact()
+        .await
+        .unwrap()
+}
+
+/// Set how the engine swaps the protocol fees in `asset_id`, as the engine itself
+pub async fn set_protocol_fee_route(
+    dex_engine_contract: &Contract,
+    asset_id: &AssetId,
+    route: &ProtocolFeeRoute,
+) -> ExecutionFinalResult {
+    dex_engine_contract
+        .as_account()
+        .call(dex_engine_contract.id(), "set_protocol_fee_route")
+        .max_gas()
+        .deposit(NearToken::from_yoctonear(1))
+        .args_json(json!({ "asset_id": asset_id, "route": route }))
+        .transact()
+        .await
+        .unwrap()
+}
+
+pub async fn get_protocol_fee_balances(dex_engine_contract: &Contract) -> HashMap<AssetId, u128> {
+    dex_engine_contract
+        .view("get_protocol_fee_balances")
+        .await
+        .unwrap()
+        .json::<HashMap<AssetId, TokenAmount>>()
+        .unwrap()
+        .into_iter()
+        .map(|(asset_id, balance)| (asset_id, balance.get()))
+        .collect()
 }
 
 /// The result of `waiting` once every receipt of its transaction ran. Awaiting a transaction

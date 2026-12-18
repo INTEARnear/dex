@@ -328,6 +328,17 @@ pub fn report_outcome(
             } => {
                 deployed_code_hashes.push((dex_id, code_hash, swap_code_hash));
             }
+            IntearDexEvent::ProtocolFeesSent {
+                staking_contract_id,
+                asset_id,
+                amount,
+            } => {
+                let metadata = metadata_cache.get(&asset_id)?;
+                activity_lines.push(format!(
+                    "{staking_contract_id} took {} of protocol fees",
+                    display::format_amount(amount.get(), metadata.as_ref())
+                ));
+            }
             #[allow(deprecated)]
             IntearDexEvent::UserBalanceUpdate {
                 account_id,

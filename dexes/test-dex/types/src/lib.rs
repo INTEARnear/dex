@@ -11,6 +11,9 @@ pub enum SwapMessage {
     Same,
     /// Swap on an x * y = k pool
     Pool { pool_id: PoolId },
+    /// Swap an exact amount of an asset for itself less `protocol_fee`, of which the engine
+    /// takes its share if it takes protocol fees in the asset, and the dex keeps the rest
+    SameWithProtocolFee { protocol_fee: TokenAmount },
     /// Swap at the rate that the oracle with `oracle_key` responded to
     /// `request` with: the borsh of a u128 of output per input. The dex
     /// pays the output from its own balance, and trusts any oracle.

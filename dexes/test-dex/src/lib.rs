@@ -56,6 +56,24 @@ impl Dex for TestDex {
                 }
             }
             SwapMessage::Pool { pool_id } => self.swap_on_pool(request, pool_id),
+            SwapMessage::SameWithProtocolFee { protocol_fee } => {
+                expect!(
+                    request.asset_in == request.asset_out,
+                    "Asset in and asset out must be the same"
+                );
+                let SwapRequestAmount::ExactIn(amount_in) = request.amount else {
+                    panic!("Only exact amounts in take a protocol fee");
+                };
+                let mut protocol_fees = ProtocolFees::default();
+                protocol_fees.take_protocol_share(&request.asset_in, protocol_fee);
+                SwapResponse {
+                    amount_in,
+                    amount_out: amount_in
+                        .checked_sub(protocol_fee)
+                        .expect("Protocol fee is more than the amount in"),
+                    protocol_fees,
+                }
+            }
             SwapMessage::OracleRate {
                 oracle_key,
                 request: oracle_request,

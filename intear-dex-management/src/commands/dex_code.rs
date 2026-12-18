@@ -26,6 +26,8 @@ const CALL_AFTER_DEPLOY_ARG: &[u8] = b"call_after_deploy";
 const SWAP_CODE_ARG: &[u8] = b"swap_code_base64";
 /// The host function that dex code reads fee discounts from the engine with
 const FEE_DISCOUNT_HOST_FUNCTION: &str = "fee_discount";
+/// The host function that dex code asks the engine whether it takes protocol fees in an asset with
+const PROTOCOL_FEE_HOST_FUNCTION: &str = "protocol_fee_enabled_for_asset";
 /// The view of dex code from while dexes checked fee discounts themselves, which stored the key
 /// that signed them in their state
 const DEX_FEE_DISCOUNT_SIGNER_VIEW: &str = "get_fee_discount_signer";
@@ -264,6 +266,16 @@ pub fn plan_code_deployment(
         && engine::is_before_fee_discounts(&preflight.network_config, &preflight.block_reference)?
     {
         return Err(PreflightError::EngineBeforeFeeDiscounts {
+            dex_id: dex_id.clone(),
+        }
+        .into_report());
+    }
+    if module
+        .imports()
+        .any(|import| import.name() == PROTOCOL_FEE_HOST_FUNCTION)
+        && engine::is_before_protocol_fees(&preflight.network_config, &preflight.block_reference)?
+    {
+        return Err(PreflightError::EngineBeforeProtocolFees {
             dex_id: dex_id.clone(),
         }
         .into_report());

@@ -9,6 +9,7 @@ pub mod info;
 pub mod operations;
 pub mod oracle;
 pub mod pause;
+pub mod protocol_fees;
 pub mod storage;
 pub mod transfer;
 pub mod upgrade;
@@ -72,6 +73,11 @@ pub enum EngineAction {
     ))]
     /// Who signs the fee discounts of swaps: show, set-signer, disable
     FeeDiscounts(self::fee_discounts::FeeDiscountsCommands),
+    #[strum_discriminants(strum(
+        message = "protocol-fees - The staking contract that protocol fees are swapped for and sent to, and their routes"
+    ))]
+    /// The staking contract that protocol fees are swapped for and sent to, and their routes
+    ProtocolFees(self::protocol_fees::ProtocolFeesCommands),
     #[strum_discriminants(strum(
         message = "pause     - Stop deposits, withdrawals, swaps and dex calls"
     ))]

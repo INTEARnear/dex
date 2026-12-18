@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 
 use color_eyre::eyre::{Context, bail};
 use intear_dex_common::{AssetId, DexId, TokenAmount};
-use intear_dex_types::AccountOrDexId;
+use intear_dex_types::{AccountOrDexId, ProtocolFeeRoute, StakingContract};
 use near_cli_rs::common::JsonRpcClientExt;
 use near_cli_rs::config::NetworkConfig;
 use near_jsonrpc_client::methods::block::RpcBlockRequest;
@@ -96,22 +96,21 @@ pub fn is_paused(
     )
 }
 
-/// Whether the engine's code is from before dexes deployed swap code, so its state is without the
-/// swap codes, which `migrate` of the code with them adds
-pub fn is_before_swap_codes(
+/// Whether the engine's code is from before it took protocol fees, so its state is without the
+/// staking contract and protocol fees, which `migrate` of the code with them adds, and it can't run
+/// dex code that asks it which assets it takes protocol fees in
+pub fn is_before_protocol_fees(
     network_config: &NetworkConfig,
     block_reference: &BlockReference,
 ) -> color_eyre::eyre::Result<bool> {
-    let code = super::account::view_code(
+    let staking_contract = super::view_function_result(
         network_config,
         block_reference,
         &ENGINE_ACCOUNT_ID.to_owned(),
+        "get_staking_contract",
+        serde_json::to_vec(&json!({}))?,
     )?;
-    let module = wasmi::Module::new(&wasmi::Engine::default(), &code)
-        .wrap_err_with(|| format!("The code of {ENGINE_ACCOUNT_ID} doesn't compile"))?;
-    Ok(!module
-        .exports()
-        .any(|export| export.name() == "dex_swap_code"))
+    Ok(staking_contract.is_none())
 }
 
 /// Whether the engine's code is from before it took fee discounts, so its state is without the
@@ -154,6 +153,48 @@ pub fn fee_discount_signer(
         block_reference,
         &ENGINE_ACCOUNT_ID.to_owned(),
         "get_fee_discount_signer",
+        json!({}),
+    )
+}
+
+/// Where the engine sends what protocol fees were swapped for, if it's set
+pub fn staking_contract(
+    network_config: &NetworkConfig,
+    block_reference: &BlockReference,
+) -> color_eyre::eyre::Result<Option<StakingContract>> {
+    super::view_json(
+        network_config,
+        block_reference,
+        &ENGINE_ACCOUNT_ID.to_owned(),
+        "get_staking_contract",
+        json!({}),
+    )
+}
+
+/// The protocol fees that the engine holds, in every asset that dexes take them in
+pub fn protocol_fee_balances(
+    network_config: &NetworkConfig,
+    block_reference: &BlockReference,
+) -> color_eyre::eyre::Result<BTreeMap<AssetId, TokenAmount>> {
+    super::view_json(
+        network_config,
+        block_reference,
+        &ENGINE_ACCOUNT_ID.to_owned(),
+        "get_protocol_fee_balances",
+        json!({}),
+    )
+}
+
+/// How the engine swaps the protocol fees in each asset for the staking token
+pub fn protocol_fee_routes(
+    network_config: &NetworkConfig,
+    block_reference: &BlockReference,
+) -> color_eyre::eyre::Result<BTreeMap<AssetId, ProtocolFeeRoute>> {
+    super::view_json(
+        network_config,
+        block_reference,
+        &ENGINE_ACCOUNT_ID.to_owned(),
+        "get_protocol_fee_routes",
         json!({}),
     )
 }

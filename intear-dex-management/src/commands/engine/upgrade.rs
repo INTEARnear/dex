@@ -224,7 +224,7 @@ impl BuildContext {
             ));
         }
         lines.push(
-            "deploy calls migrate on the new code right after it's deployed if the state of the deployed code is from before swap codes, else is_paused".to_string(),
+            "deploy calls migrate on the new code right after it's deployed if the state of the deployed code is from before protocol fees, else is_paused".to_string(),
         );
         tracing::info!("{}", lines.join("\n│  "));
         Ok(Self)
@@ -348,9 +348,9 @@ impl DeployContext {
             &previous_context,
             ENGINE_ACCOUNT_ID.to_owned(),
             move |preflight| {
-                // The new code can't read state from before swap codes until it migrates it, and
-                // otherwise a view shows that it reads the state
-                let (then_call, then_call_args) = if engine::is_before_swap_codes(
+                // The new code can't read state from before protocol fees until it migrates it,
+                // and otherwise a view shows that it reads the state
+                let (then_call, then_call_args) = if engine::is_before_protocol_fees(
                     &preflight.network_config,
                     &preflight.block_reference,
                 )? {
