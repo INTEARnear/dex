@@ -23,7 +23,8 @@ use crate::planning::{self, FunctionCall, ONE_YOCTO_NEAR, Preflight, Transaction
 
 const SET_STAKING_CONTRACT_GAS: Gas = Gas::from_teragas(10);
 const SET_ROUTE_GAS: Gas = Gas::from_teragas(10);
-/// The swaps run in this call, or with what's left of it once the oracle responds
+/// The swaps run in this call, or once the oracle responds with the gas that the engine reserves
+/// for each and what's left of this
 const SWAP_GAS: Gas = Gas::from_teragas(300);
 /// ft_transfer_call to the staking contract takes 50 Tgas, and its callback 10
 const SEND_GAS: Gas = Gas::from_teragas(100);
@@ -502,7 +503,7 @@ impl SwapProtocolFeesContext {
                                 .into_report()
                             })?;
                         steps.push(format!(
-                            "Pay the oracle {} its fee of {} from the protocol fees",
+                            "Pay the oracle {} its fee of {} from the protocol fees if the swaps run",
                             oracle_request.oracle_key,
                             display::format_amount(oracle_fee, metadata.as_ref())
                         ));
@@ -516,7 +517,7 @@ impl SwapProtocolFeesContext {
                 ));
                 if route.oracle_request.is_some() {
                     steps.push(
-                        "The swaps run once the oracle responds, and if it doesn't respond in time, its fee and what would be swapped go back to the protocol fees"
+                        "The swaps run once the oracle responds, and if it doesn't respond in time or they fail, its fee and what would be swapped go back to the protocol fees"
                             .to_string(),
                     );
                 }

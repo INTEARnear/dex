@@ -27,6 +27,7 @@ use crate::{
 
 const GAS_FOR_PROTOCOL_FEES_TRANSFER_CALL: Gas = Gas::from_tgas(50);
 const GAS_FOR_AFTER_PROTOCOL_FEES_SENT: Gas = Gas::from_tgas(10);
+pub const GAS_FOR_PROTOCOL_FEE_SWAP: Gas = Gas::from_tgas(30);
 
 #[near]
 impl DexEngine {
@@ -89,8 +90,9 @@ impl DexEngine {
     }
 
     /// Swap the protocol fees in `asset_id`, for the staking token, which stays in the protocol fees
-    /// until `send_protocol_fees`. When the route makes an oracle request, its fee is paid from the
-    /// protocol fees in `asset_id`, and the swaps run once the oracle responds.
+    /// until `send_protocol_fees`. When the route makes an oracle request, the swaps run once the
+    /// oracle responds, with [`GAS_FOR_PROTOCOL_FEE_SWAP`] for each that this call attaches, and
+    /// its fee is paid from the protocol fees in `asset_id` if they run.
     pub fn swap_protocol_fees(&mut self, asset_id: AssetId) {
         self.assert_not_paused();
         let Some(route) = self.protocol_fee_routes.get(&asset_id).cloned() else {
@@ -245,8 +247,9 @@ impl DexEngine {
         OracleRequestOutcome::OperationsRan
     }
 
-    /// Pay the oracle its fee if it responded, and put back the protocol fees that didn't swap,
-    /// and the fee if the oracle didn't respond
+    /// Pay the oracle its fee if the swaps ran with its response, and else put back the protocol
+    /// fees and the fee. Protocol fees pay only for swaps that ran, since anyone can start swaps
+    /// that fail after the oracle responds, such as with too little gas left for them.
     #[private]
     pub fn after_oracle_operations_to_swap_protocol_fees(
         &mut self,
@@ -255,6 +258,9 @@ impl DexEngine {
         oracle_fee: OracleFee,
         #[callback_result] outcome: Result<OracleRequestOutcome, PromiseError>,
     ) {
+        if outcome.is_err() {
+            near_sdk::env::log_str("Swapping protocol fees after the oracle request failed");
+        }
         let mut events = CallEvents::default();
         match outcome {
             Ok(OracleRequestOutcome::OperationsRan) => {
@@ -265,18 +271,8 @@ impl DexEngine {
                     oracle_fee.amount,
                 );
             }
-            Ok(OracleRequestOutcome::OracleTimedOut) => {
+            Ok(OracleRequestOutcome::OracleTimedOut) | Err(_) => {
                 self.internal_increase_protocol_fees(&oracle_fee.asset_id, oracle_fee.amount);
-                self.internal_increase_protocol_fees(&asset_id, amount_in);
-            }
-            Err(_) => {
-                near_sdk::env::log_str("Swapping protocol fees after the oracle request failed");
-                self.internal_increase_assets(
-                    &mut events,
-                    AccountOrDexId::Account(oracle_fee.receiver_id),
-                    oracle_fee.asset_id,
-                    oracle_fee.amount,
-                );
                 self.internal_increase_protocol_fees(&asset_id, amount_in);
             }
         }
@@ -410,7 +406,7 @@ impl DexEngine {
             })
             .to_string(),
             NearToken::ZERO,
-            Gas::from_gas(0),
+            GAS_FOR_PROTOCOL_FEE_SWAP.saturating_mul(swaps.len() as u64),
             GasWeight(1),
             yield_id,
         )

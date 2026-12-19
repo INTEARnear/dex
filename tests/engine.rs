@@ -3,6 +3,7 @@ use crate::common::*;
 use intear_dex::oracle::{
     GAS_FOR_AFTER_ORACLE_OPERATIONS, MAX_ORACLE_REQUEST_BYTES, MAX_ORACLE_RESPONSE_BYTES,
 };
+use intear_dex::protocol_fees::GAS_FOR_PROTOCOL_FEE_SWAP;
 use intear_dex_common::{AssetId, DexId, FeeFraction, SwapRequestAmount, TokenAmount};
 use intear_dex_types::{
     AccountOrDexId, DexCallAfterDeploy, IntearDexEvent, Operation, OracleFeeSwap,
@@ -8713,7 +8714,8 @@ async fn test_protocol_fee_swap_after_oracle_request() {
     assert_eq!(protocol_fees_in(&ft1_asset_id).await, 200);
     assert_eq!(balance_on_engine(&user3, &ft1_asset_id).await, 0);
 
-    // If the swaps fail with the oracle's response, it takes its fee, and the rest goes back
+    // If the swaps fail with the oracle's response, the protocol fees don't pay it, and everything
+    // goes back, so that swaps that fail can't spend them on the oracle again and again
     let waiting = start_swap().await;
     let nonces = waiting_for_oracle_request(&sandbox, &[&waiting], &request).await;
     let outcome = oracle_respond(
@@ -8731,8 +8733,24 @@ async fn test_protocol_fee_swap_after_oracle_request() {
     assert!(
         format!("{result:?}").contains("Swapping protocol fees after the oracle request failed")
     );
-    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 200 - oracle_fee);
-    assert_eq!(balance_on_engine(&user3, &ft1_asset_id).await, oracle_fee);
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 200);
+    assert_eq!(balance_on_engine(&user3, &ft1_asset_id).await, 0);
+
+    // Anyone who starts them with too little gas left for them fails at once, since their gas is
+    // reserved when they start, so that the oracle doesn't respond to swaps that can't run
+    let gas_for_little_more_than_the_callback_after_swaps =
+        GAS_FOR_AFTER_ORACLE_OPERATIONS.saturating_add(Gas::from_tgas(7));
+    let result = user1
+        .call(dex_engine_contract.id(), "swap_protocol_fees")
+        .gas(gas_for_little_more_than_the_callback_after_swaps)
+        .args_json(json!({ "asset_id": ft1_asset_id }))
+        .transact()
+        .await
+        .unwrap();
+    assert!(!result.is_success());
+    assert!(format!("{result:?}").contains("Exceeded the prepaid gas"));
+    assert_eq!(protocol_fees_in(&ft1_asset_id).await, 200);
+    assert_eq!(balance_on_engine(&user3, &ft1_asset_id).await, 0);
 
     // And if they run, the oracle takes its fee, and the rest is swapped at its rate
     let waiting = start_swap().await;
@@ -8749,13 +8767,10 @@ async fn test_protocol_fee_swap_after_oracle_request() {
     assert_gas_key_call_success(&outcome).unwrap();
     let result = waiting.await.unwrap();
     assert_success(&result).unwrap();
-    let swapped = 200 - 2 * oracle_fee;
+    let swapped = 200 - oracle_fee;
     assert_eq!(protocol_fees_in(&ft1_asset_id).await, 0);
     assert_eq!(protocol_fees_in(&staking_token).await, swapped * rate);
-    assert_eq!(
-        balance_on_engine(&user3, &ft1_asset_id).await,
-        2 * oracle_fee
-    );
+    assert_eq!(balance_on_engine(&user3, &ft1_asset_id).await, oracle_fee);
     assert_eq!(total_in_custody(&ft1_asset_id).await, ft1_in_custody);
 }
 
@@ -9360,13 +9375,17 @@ async fn test_protocol_fee_migration_of_mainnet_state() {
     assert!(balances[&usdc_asset_id] > 0 && balances[&usdt_asset_id] > 0);
 
     // The protocol fees in USDt and USDC are swapped for the staking token once the oracle
-    // responds to the routes' requests
+    // responds to the routes' requests, even if the call that starts their two swaps leaves them
+    // only the gas that the engine reserves for them
+    let gas_for_the_call_and_what_it_reserves = Gas::from_tgas(7)
+        .saturating_add(GAS_FOR_PROTOCOL_FEE_SWAP.saturating_mul(2))
+        .saturating_add(GAS_FOR_AFTER_ORACLE_OPERATIONS);
     for asset_id in [&usdt_asset_id, &usdc_asset_id] {
         let staking_tokens_before =
             get_protocol_fee_balances(&dex_engine_contract).await[&staking_token];
         let waiting = trader
             .call(dex_engine_contract.id(), "swap_protocol_fees")
-            .max_gas()
+            .gas(gas_for_the_call_and_what_it_reserves)
             .args_json(json!({ "asset_id": asset_id }))
             .transact_async()
             .await
