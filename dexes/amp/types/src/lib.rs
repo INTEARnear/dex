@@ -65,7 +65,7 @@ pub struct ProtocolFeeShare {
     percent: u32,
 }
 
-pub const PROTOCOL_FEE_SHARE: ProtocolFeeShare = ProtocolFeeShare { percent: 20 };
+pub const PROTOCOL_FEE_SHARE: ProtocolFeeShare = ProtocolFeeShare { percent: 40 };
 
 impl ProtocolFeeShare {
     pub fn of(self, fee: FeeFraction) -> FeeFraction {

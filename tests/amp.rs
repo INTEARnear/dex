@@ -598,9 +598,9 @@ async fn test_amp_swaps_at_oracle_price() {
     } = &test.context;
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
-    // 0.1% to the pool, of which the protocol takes 20%
+    // 0.1% to the pool, of which the protocol takes 40%
     let fee = FeeFraction::new(1_000);
-    let fee_fractions = [800, 200];
+    let fee_fractions = [600, 400];
     let liquidity = (near(1_000_000), usdc(3_750_000));
 
     // Only the owner of the dex creates pools
@@ -778,7 +778,7 @@ async fn test_amp_swaps_at_oracle_price() {
             near_asset_id
         )
         .await,
-        near_in * 200 / 1_000_000
+        near_in * 400 / 1_000_000
     );
 
     // Swaps are denied if the prices of exchanges are more than 0.5% apart, there are less than 3
@@ -986,7 +986,7 @@ async fn test_amp_fees_and_liquidity() {
     } = &test.context;
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
-    // 0.3% to the pool, of which the protocol takes 20%
+    // 0.3% to the pool, of which the protocol takes 40%
     let liquidity = (near(1_000_000), usdc(3_750_000));
     let pool_id = test
         .create_pool(test.create_pool_args(FeeFraction::new(3_000), liquidity))
@@ -1076,8 +1076,8 @@ async fn test_amp_fees_and_liquidity() {
         )
         .await;
     assert_success(&result).unwrap();
-    let pool_fee = near_in * 2_400 / 1_000_000;
-    let protocol_fee = near_in * 600 / 1_000_000;
+    let pool_fee = near_in * 1_800 / 1_000_000;
+    let protocol_fee = near_in * 1_200 / 1_000_000;
     assert_eq!(
         get_pending_fees(
             dex_engine_contract,
@@ -1270,7 +1270,7 @@ async fn test_amp_add_liquidity_in_any_ratio() {
     } = &test.context;
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
-    // 0.3% to the pool, of which the protocol takes 20%
+    // 0.3% to the pool, of which the protocol takes 40%
     let liquidity = (near(1_000_000), usdc(3_750_000));
     let pool_id = test
         .create_pool(test.create_pool_args(FeeFraction::new(3_000), liquidity))
@@ -1343,7 +1343,7 @@ async fn test_amp_add_liquidity_in_any_ratio() {
         .iter()
         .find_map(|(asset_id, amount)| (asset_id == near_asset_id).then_some(*amount))
         .unwrap();
-    let expected_near_fee = near_in / 2 * 600 / 1_000_000 / 2;
+    let expected_near_fee = near_in / 2 * 1_200 / 1_000_000 / 2;
     assert!(
         protocol_near_fee.abs_diff(expected_near_fee) < expected_near_fee / 20,
         "{protocol_near_fee} {expected_near_fee}"
@@ -1439,7 +1439,7 @@ async fn test_amp_set_fee() {
         new_fee
     );
 
-    // Swaps pay the new fee, of which the protocol takes 20%
+    // Swaps pay the new fee, of which the protocol takes 40%
     let near_in = near(100);
     let result = test
         .swap_with_prices(
@@ -1461,7 +1461,7 @@ async fn test_amp_set_fee() {
             near_asset_id
         )
         .await,
-        near_in * 600 / 1_000_000
+        near_in * 1_200 / 1_000_000
     );
 }
 
@@ -1479,8 +1479,8 @@ async fn test_amp_swaps_pay_the_oracle() {
     } = &test.context;
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
-    // 0.1% to the pool, of which the protocol takes 20%
-    let fee_fractions = [800, 200];
+    // 0.1% to the pool, of which the protocol takes 40%
+    let fee_fractions = [600, 400];
     let liquidity = (near(1_000_000), usdc(3_750_000));
     let pool_id = test
         .create_pool(test.create_pool_args(FeeFraction::new(1_000), liquidity))
@@ -1658,9 +1658,9 @@ async fn test_amp_fixed_price_pool() {
     } = &test.context;
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
-    // 0.1% to the pool, of which the protocol takes 20%
+    // 0.1% to the pool, of which the protocol takes 40%
     let fee = FeeFraction::new(1_000);
-    let fee_fractions = [800, 200];
+    let fee_fractions = [600, 400];
     let liquidity = (near(1_000_000), usdc(3_750_000));
     let fixed_price = agreeing_prices()
         .median_price(
@@ -1825,9 +1825,9 @@ async fn test_amp_set_fixed_price() {
     } = &test.context;
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
-    // 0.1% to the pool, of which the protocol takes 20%
+    // 0.1% to the pool, of which the protocol takes 40%
     let fee = FeeFraction::new(1_000);
-    let fee_fractions = [800, 200];
+    let fee_fractions = [600, 400];
     let liquidity = (near(1_000_000), usdc(3_750_000));
     let fixed_price = agreeing_prices()
         .median_price(
@@ -2056,9 +2056,9 @@ async fn test_amp_routes() {
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
     let xaut_asset_id = &AssetId::Nep141(ft3.id().clone());
-    // 0.1% to the pool, of which the protocol takes 20%
+    // 0.1% to the pool, of which the protocol takes 40%
     let fee = FeeFraction::new(1_000);
-    let fee_fractions = [800, 200];
+    let fee_fractions = [600, 400];
     let near_usdc_liquidity = (near(1_000_000), usdc(3_750_000));
     let big_pool_id = test
         .create_pool(test.create_pool_args(fee, near_usdc_liquidity))
@@ -2338,9 +2338,9 @@ async fn test_amp_complex_route() {
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
     let xaut_asset_id = &AssetId::Nep141(ft3.id().clone());
-    // 0.1% to the pool, of which the protocol takes 20%
+    // 0.1% to the pool, of which the protocol takes 40%
     let fee = FeeFraction::new(1_000);
-    let fee_fractions = [800, 200];
+    let fee_fractions = [600, 400];
     let create_pool = async |assets: (&AssetId, &AssetId), decimals, liquidity| {
         test.create_pool(CreatePoolArgs {
             assets: (assets.0.clone(), assets.1.clone()),
@@ -2733,7 +2733,7 @@ async fn test_amp_swaps_run_the_swap_code() {
         pool.rated(fixed_price)
             .exact_in_amount_out(
                 AssetIndex::First,
-                TokenAmount::new(after_fees(near(100), &[800, 200]))
+                TokenAmount::new(after_fees(near(100), &[600, 400]))
             )
             .get()
     );
@@ -2812,7 +2812,7 @@ async fn test_amp_protocol_fees() {
     let dex_id = &test.dex_id;
     let (near_asset_id, usdc_asset_id) = (&test.near_asset_id, &test.usdc_asset_id);
     let xaut_asset_id = AssetId::Nep141(ft3.id().clone());
-    // 0.1% to the pools, of which the protocol takes 20%
+    // 0.1% to the pools, of which the protocol takes 40%
     let fee = FeeFraction::new(1_000);
     let near_usdc_pool_id = test
         .create_pool(test.create_pool_args(fee, (near(1_000_000), usdc(3_750_000))))

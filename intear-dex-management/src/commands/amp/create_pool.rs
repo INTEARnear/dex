@@ -150,7 +150,7 @@ impl NewPoolContext {
 #[interactive_clap(output_context = PoolFeeContext)]
 pub struct PoolFee {
     #[interactive_clap(skip_default_input_arg)]
-    /// The fee of swaps, of which the protocol takes 20%, e.g. 0.05%
+    /// The fee of swaps, of which the protocol takes 40%, e.g. 0.05%
     fee: PercentArg,
     #[interactive_clap(named_arg)]
     /// Select network
@@ -159,7 +159,7 @@ pub struct PoolFee {
 
 impl PoolFee {
     fn input_fee(_context: &NewPoolContext) -> color_eyre::eyre::Result<Option<PercentArg>> {
-        crate::inputs::prompt("The fee of swaps? The protocol takes 20% of it. e.g. 0.05%")
+        crate::inputs::prompt("The fee of swaps? The protocol takes 40% of it. e.g. 0.05%")
     }
 }
 

@@ -1578,8 +1578,8 @@ async fn test_xyk_fees() {
     let first_pool_id = PoolId::new(0);
 
     let fee_fraction = 10_000u32; // 1%
-    let receiver_fee_fraction = 8_000u32;
-    let protocol_fee_fraction = 2_000u32;
+    let receiver_fee_fraction = 6_000u32;
+    let protocol_fee_fraction = 4_000u32;
 
     let wasms = get_compiled_wasms().await;
 
@@ -1728,7 +1728,7 @@ async fn test_xyk_fees() {
         .unwrap();
     assert_success(&result).unwrap();
 
-    // fee = 100_000_000 * 8_000 / 1_000_000 = 800_000
+    // fee = 100_000_000 * 6_000 / 1_000_000 = 600_000
     let fee_amount = swap_amount_ft1 * receiver_fee_fraction as u128 / 1_000_000;
     let protocol_fee_amount = swap_amount_ft1 * protocol_fee_fraction as u128 / 1_000_000;
     let amount_after_fee = swap_amount_ft1 - fee_amount - protocol_fee_amount;
@@ -1995,9 +1995,9 @@ async fn test_xyk_scheduled_fees() {
     .unwrap()
     .expect("missing internal fee balance for user2 after withdraw_fees")
     .0;
-    // 20% protocol fee
+    // 40% protocol fee
     let expected_fee_fraction_after_fast_forward =
-        expected_fee_fraction_after_fast_forward as u128 * 80 / 100;
+        expected_fee_fraction_after_fast_forward as u128 * 60 / 100;
     // +/- 1% to account for fast_forward time inconsistency
     const TIME_INCONSISTENCY_PERCENT: u128 = 1;
     let min_fee_fraction =
@@ -2024,7 +2024,7 @@ async fn test_xyk_scheduled_fees() {
         .0;
     let one_fee_fraction_amount = swap_amount_ft1 / 1_000_000;
     assert!(
-        (protocol_fee_amount * 4..protocol_fee_amount * 4 + 5 * one_fee_fraction_amount)
+        (protocol_fee_amount * 3 / 2..protocol_fee_amount * 3 / 2 + 5 * one_fee_fraction_amount)
             .contains(&user2_fee_balance),
         "The protocol took {protocol_fee_amount} and the receiver {user2_fee_balance}"
     );
@@ -2303,8 +2303,8 @@ async fn test_xyk_pool_fees() {
     let first_pool_id = PoolId::new(0);
 
     let fee_fraction = 10_000u32; // 1%
-    let pool_fee_fraction = 8_000u32;
-    let protocol_fee_fraction = 2_000u32;
+    let pool_fee_fraction = 6_000u32;
+    let protocol_fee_fraction = 4_000u32;
 
     let wasms = get_compiled_wasms().await;
 
@@ -3065,8 +3065,8 @@ async fn test_xyk_launch_pool_sell_fees_are_in_near() {
     let sell_amount_ft2 = 50_000_000u128;
     let first_pool_id = PoolId::new(0);
     let fee_fraction = 10_000u32; // 1%
-    let receiver_fee_fraction = 8_000u32;
-    let protocol_fee_fraction = 2_000u32;
+    let receiver_fee_fraction = 6_000u32;
+    let protocol_fee_fraction = 4_000u32;
     let protocol_fee_receiver: AccountId = "plach.intear.near".parse().unwrap();
 
     let wasms = get_compiled_wasms().await;
@@ -3333,8 +3333,8 @@ async fn test_xyk_launch_pool_quoted_in_ft() {
     let sell_amount_ft2 = 50_000_000u128;
     let first_pool_id = PoolId::new(0);
     let fee_fraction = 10_000u32; // 1%
-    let receiver_fee_fraction = 8_000u32;
-    let protocol_fee_fraction = 2_000u32;
+    let receiver_fee_fraction = 6_000u32;
+    let protocol_fee_fraction = 4_000u32;
     let protocol_fee_receiver: AccountId = "plach.intear.near".parse().unwrap();
 
     let wasms = get_compiled_wasms().await;
@@ -3756,8 +3756,8 @@ async fn test_xyk_launch_pool_community_fees() {
     let sell_amount_ft2 = 50_000_000u128;
     let first_pool_id = PoolId::new(0);
     let fee_fraction = 10_000u32; // 1%
-    let receiver_fee_fraction = 8_000u32;
-    let protocol_fee_fraction = 2_000u32;
+    let receiver_fee_fraction = 6_000u32;
+    let protocol_fee_fraction = 4_000u32;
 
     let wasms = get_compiled_wasms().await;
 
@@ -4291,10 +4291,10 @@ async fn check_xyk_fee_discount(fee_discount_signer_key_type: KeyType) {
     let exact_amount_out_ft2 = 1_000_000u128;
 
     let fee_fraction = 10_000u32; // 1%
-    let receiver_fee_fraction = 8_000u32;
-    let protocol_fee_fraction = 2_000u32;
-    let half_discounted_fee_fraction = 4_000u32;
-    let half_discounted_protocol_fee_fraction = 1_000u32;
+    let receiver_fee_fraction = 6_000u32;
+    let protocol_fee_fraction = 4_000u32;
+    let half_discounted_fee_fraction = 3_000u32;
+    let half_discounted_protocol_fee_fraction = 2_000u32;
 
     let fee_discount_signer =
         SecretKey::from_seed(fee_discount_signer_key_type, "fee-discount-signer");
@@ -5174,7 +5174,7 @@ async fn test_xyk_fee_discount_on_every_swap_of_the_operations() {
     let result = execute(&swaps_one_after_another, None).await;
     assert_success(&result).unwrap();
     let (ft1_fees, ft2_fees) = pools.user2_pending_fees().await;
-    assert_eq!(ft1_fees, swap_amount_ft1 * 8 / 1000);
+    assert_eq!(ft1_fees, swap_amount_ft1 * 6 / 1000);
     assert!(ft2_fees > 0);
 }
 
@@ -5362,8 +5362,8 @@ async fn test_xyk_reinvest_pool_fees() {
     let initial_shares = 10u128.pow(18);
 
     let fee_fraction = 10_000u32; // 1%
-    let pool_fee_fraction = 8_000u32;
-    let protocol_fee_fraction = 2_000u32;
+    let pool_fee_fraction = 6_000u32;
+    let protocol_fee_fraction = 4_000u32;
 
     let wasms = get_compiled_wasms().await;
 

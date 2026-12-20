@@ -452,7 +452,7 @@ pub struct SetFee {
     /// The pool id
     pool_id: PoolIdArg,
     #[interactive_clap(skip_default_input_arg)]
-    /// The new fee of swaps, of which the protocol takes 20%, e.g. 0.05%
+    /// The new fee of swaps, of which the protocol takes 40%, e.g. 0.05%
     fee: PercentArg,
     #[interactive_clap(named_arg)]
     /// Select network
@@ -471,7 +471,7 @@ impl SetFee {
     }
 
     fn input_fee(_context: &AmpContext) -> color_eyre::eyre::Result<Option<PercentArg>> {
-        crate::inputs::prompt("The new fee of swaps? The protocol takes 20% of it. e.g. 0.05%")
+        crate::inputs::prompt("The new fee of swaps? The protocol takes 40% of it. e.g. 0.05%")
     }
 }
 
